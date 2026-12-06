@@ -89,7 +89,7 @@ OUTPUT_REVERSE_READOUT: dict[str, bool] = {"A": False, "B": True, "C": False, "D
 
 DEFAULT_2MIN_EXPOSURE_SECONDS: float = 95.04  # 60 frames * 0.8 CRMITEN * 1.98 s
 CRMITEN_BLOCK10_VAR_FACTOR: float = 0.84285
-_ONEDBLACK_CAD_BUCKETS: tuple[int, ...] = (32, 256, 4096)
+_ONEDBLACK_CAD_BUCKETS: tuple[int, ...] = (32, 256, 512)
 _PRESMEAR_WIDTH_BUCKETS: tuple[int, ...] = (16, 64, 512, 1056, 2048)
 
 
@@ -521,90 +521,332 @@ def _enforce_missing_cadence_policy(
 # ---------------------------------------------------------------------------
 
 
-def _repair_partial_onedblack_cadence(
-    y_cad: np.ndarray, q_sci_np: np.ndarray, q_ov_np: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Exact masked Cholesky-Legendre least-squares fit for a cadence with ``NaN`` row gaps."""
-    y_sci = y_cad[:2048]
-    m_sci = np.isfinite(y_sci)
-    n_fin = int(np.sum(m_sci))
-    if n_fin < 64:
-        return np.full(2078, np.nan, dtype=np.float64), np.full(2078, np.nan, dtype=np.float64)
+def _interp_rows_2d(
+    r_target: np.ndarray, r_obs: np.ndarray, y_obs: np.ndarray
+) -> np.ndarray:
+    """Vectorized 1D piecewise-linear interpolation matching ``np.interp`` along axis 1."""
+    if len(r_obs) == 1:
+        return np.broadcast_to(y_obs[:, :1], (y_obs.shape[0], len(r_target))).copy()
+    idx_hi = np.clip(np.searchsorted(r_obs, r_target, side="right"), 1, len(r_obs) - 1)
+    idx_lo = idx_hi - 1
+    r_lo = r_obs[idx_lo]
+    r_hi = r_obs[idx_hi]
+    w = np.clip((r_target - r_lo) / (r_hi - r_lo), 0.0, 1.0)
+    return y_obs[:, idx_lo] + (y_obs[:, idx_hi] - y_obs[:, idx_lo]) * w[None, :]
 
-    q_m, y_m = q_sci_np[m_sci], y_sci[m_sci]
-    chol_l = sp_linalg.cholesky(
-        q_m.T @ q_m + 1e-14 * np.eye(50, dtype=np.float64), lower=True, check_finite=False
+
+def _solve_masked_sci_group(
+    y_sci_grp: np.ndarray, m_sci: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized QR-Legendre AIC solver for cadences sharing partial science mask ``m_sci``."""
+    m_cad = y_sci_grp.shape[0]
+    r_obs = np.flatnonzero(m_sci).astype(np.float64)
+    n_fin = len(r_obs)
+    if n_fin < 8:
+        return (
+            np.full((m_cad, 2048), np.nan, dtype=np.float64),
+            np.full((m_cad, 2048), np.nan, dtype=np.float64),
+            np.full(m_cad, np.nan, dtype=np.float64),
+        )
+
+    span = max(float(r_obs[-1] - r_obs[0]), 1.0)
+    u_obs = 2.0 * (r_obs - r_obs[0]) / span - 1.0
+    p_max = min(50, max(1, n_fin // 4))
+    v_obs = np.polynomial.legendre.legvander(u_obs, p_max - 1)
+    q_full, r_full = np.linalg.qr(v_obs, mode="reduced")
+
+    diag_r = np.abs(np.diag(r_full))
+    bad_cols = np.flatnonzero(diag_r < 1e-3 * diag_r[0])
+    p_ok = max(1, int(bad_cols[0])) if len(bad_cols) > 0 else p_max
+    q_obs = q_full[:, :p_ok]
+    r_ok = r_full[:p_ok, :p_ok]
+
+    y_obs = y_sci_grp[:, m_sci]
+    coeffs = y_obs @ q_obs
+    y_perp = y_obs - coeffs @ q_obs.T
+    norm_perp_sq = np.sum(y_perp * y_perp, axis=1)
+
+    suffix_excl = np.cumsum((coeffs * coeffs)[:, ::-1], axis=1)[:, ::-1]
+    tail_all = np.concatenate(
+        [suffix_excl[:, 1:], np.zeros((m_cad, 1), dtype=np.float64)], axis=1
     )
-    z_orth = sp_linalg.solve_triangular(chol_l, q_m.T @ y_m, lower=True, check_finite=False)
-    c_full = sp_linalg.solve_triangular(chol_l.T, z_orth, lower=False, check_finite=False)
-    res_full = y_m - q_m @ c_full
-    norm_perp_sq = float(np.dot(res_full, res_full))
+    rss_all = norm_perp_sq[:, None] + tail_all
 
-    suffix_excl = np.cumsum((z_orth * z_orth)[::-1])[::-1]
-    tail_all = np.concatenate([suffix_excl[1:], np.zeros(1, dtype=np.float64)])
-    rss_20_49 = norm_perp_sq + tail_all[20:50]
-
+    k_min = 20 if (n_fin >= 1000 and p_ok > 20) else 0
+    ks = np.arange(k_min, p_ok, dtype=np.float64)
+    rss_cand = rss_all[:, k_min:p_ok]
     n_f = float(n_fin)
-    max_deg = min(49, max(20, (n_fin // 2) - 1))
-    ks = np.arange(20, 50, dtype=np.float64)
-    aics = np.where(
-        ks <= float(max_deg),
-        2.0 * (ks + 1.0) + n_f * np.log(np.maximum(rss_20_49 / n_f, 1e-30)),
-        np.inf,
-    )
-    best_rel = int(np.argmin(aics))
-    best_k = best_rel + 20
-    c_sel = sp_linalg.solve_triangular(
-        chol_l.T, np.where(np.arange(50) <= best_k, z_orth, 0.0), lower=False, check_finite=False
-    )
-    b1d_sci = q_sci_np @ c_sel
-    sigma2_sci = float(rss_20_49[best_rel]) / max(n_f - float(best_k + 1), 1.0)
-    v_t = sp_linalg.solve_triangular(
-        chol_l[: best_k + 1, : best_k + 1],
-        q_sci_np[:, : best_k + 1].T,
-        lower=True,
-        check_finite=False,
-    )
-    err_sci = np.sqrt(np.maximum(sigma2_sci * np.sum(v_t * v_t, axis=0), 0.0))
+    aics = 2.0 * (ks[None, :] + 1.0) + n_f * np.log(np.maximum(rss_cand / n_f, 1e-30))
+    best_rel = np.argmin(aics, axis=1)
+    best_k = best_rel + k_min
 
-    y_ov = y_cad[2048:2078]
-    m_ov = np.isfinite(y_ov)
+    coeffs_sel = np.where(np.arange(p_ok)[None, :] <= best_k[:, None], coeffs, 0.0)
+    b1d_obs = coeffs_sel @ q_obs.T
+    best_rss = rss_cand[np.arange(m_cad), best_rel]
+    sigma2_sci = best_rss / np.maximum(n_f - (best_k.astype(np.float64) + 1.0), 1.0)
+    cum_lev_obs = np.cumsum(q_obs * q_obs, axis=1)
+    err_obs = np.sqrt(np.maximum(sigma2_sci[:, None] * cum_lev_obs[:, best_k].T, 0.0))
+
+    b1d_sci = np.empty((m_cad, 2048), dtype=np.float64)
+    err_sci = np.empty((m_cad, 2048), dtype=np.float64)
+    b1d_sci[:, m_sci] = b1d_obs
+    err_sci[:, m_sci] = err_obs
+
+    unobs_mask = ~m_sci
+    if np.any(unobs_mask):
+        r_unobs = np.flatnonzero(unobs_mask).astype(np.float64)
+        used_poly_gap = False
+        if (
+            n_fin >= 1000
+            and float(r_unobs[0]) > float(r_obs[0])
+            and float(r_unobs[-1]) < float(r_obs[-1])
+        ):
+            u_unobs = 2.0 * (r_unobs - r_obs[0]) / span - 1.0
+            v_unobs = np.polynomial.legendre.legvander(u_unobs, p_ok - 1)
+            q_unobs = sp_linalg.solve_triangular(
+                r_ok.T, v_unobs.T, lower=True, check_finite=False
+            ).T
+            cum_lev_unobs = np.cumsum(q_unobs * q_unobs, axis=1)
+            max_k = int(np.max(best_k))
+            if (
+                np.all(np.isfinite(cum_lev_unobs[:, max_k]))
+                and float(np.max(cum_lev_unobs[:, max_k])) < 10.0
+            ):
+                b1d_sci[:, unobs_mask] = coeffs_sel @ q_unobs.T
+                err_sci[:, unobs_mask] = np.sqrt(
+                    np.maximum(sigma2_sci[:, None] * cum_lev_unobs[:, best_k].T, 0.0)
+                )
+                used_poly_gap = True
+        if not used_poly_gap:
+            b1d_sci[:, unobs_mask] = _interp_rows_2d(r_unobs, r_obs, b1d_obs)
+            err_sci[:, unobs_mask] = _interp_rows_2d(r_unobs, r_obs, err_obs)
+
+    return b1d_sci, err_sci, sigma2_sci
+
+
+def _solve_masked_ov_group(
+    y_ov_grp: np.ndarray,
+    m_ov: np.ndarray,
+    sigma2_sci_grp: np.ndarray,
+    b1d_sci_last: np.ndarray,
+    err_sci_last: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized overscan/smear 1D-black solver for cadences sharing mask ``m_ov``."""
+    m_cad = y_ov_grp.shape[0]
     n_ov = int(np.sum(m_ov))
     if n_ov >= 6:
-        q_ov_m, y_ov_m = q_ov_np[m_ov], y_ov[m_ov]
-        chol_ov = sp_linalg.cholesky(
-            q_ov_m.T @ q_ov_m + 1e-14 * np.eye(3, dtype=np.float64),
-            lower=True,
-            check_finite=False,
+        q_ov_m, _ = np.linalg.qr(_LEGENDRE_Q_OV_NP[m_ov], mode="reduced")
+        y_m = y_ov_grp[:, m_ov]
+        b_m = (y_m @ q_ov_m) @ q_ov_m.T
+        res = y_m - b_m
+        sigma2_ov = np.sum(res * res, axis=1) / max(float(n_ov - 3), 1.0)
+        lev = np.sum(q_ov_m * q_ov_m, axis=1)
+        e_m = np.sqrt(np.maximum(sigma2_ov[:, None] * lev[None, :], 0.0))
+
+        b1d_ov = np.empty((m_cad, 30), dtype=np.float64)
+        err_ov = np.empty((m_cad, 30), dtype=np.float64)
+        b1d_ov[:, m_ov] = b_m
+        err_ov[:, m_ov] = e_m
+        unobs_mask = ~m_ov
+        if np.any(unobs_mask):
+            r_obs = np.flatnonzero(m_ov).astype(np.float64)
+            r_unobs = np.flatnonzero(unobs_mask).astype(np.float64)
+            b1d_ov[:, unobs_mask] = _interp_rows_2d(r_unobs, r_obs, b_m)
+            err_ov[:, unobs_mask] = _interp_rows_2d(r_unobs, r_obs, e_m)
+        return b1d_ov, err_ov
+
+    if 1 <= n_ov < 6:
+        y_m = y_ov_grp[:, m_ov]
+        mean_ov = np.mean(y_m, axis=1)
+        var_ov = np.var(y_m, axis=1, ddof=1) if n_ov >= 2 else np.zeros(m_cad, dtype=np.float64)
+        sci_floor = np.where(np.isfinite(sigma2_sci_grp), np.maximum(sigma2_sci_grp, 0.0), 0.0)
+        err_val = np.sqrt(np.maximum(var_ov, sci_floor) / float(n_ov))
+        return (
+            np.broadcast_to(mean_ov[:, None], (m_cad, 30)).copy(),
+            np.broadcast_to(err_val[:, None], (m_cad, 30)).copy(),
         )
-        z_ov = sp_linalg.solve_triangular(
-            chol_ov, q_ov_m.T @ y_ov_m, lower=True, check_finite=False
-        )
-        c_ov = sp_linalg.solve_triangular(chol_ov.T, z_ov, lower=False, check_finite=False)
-        b1d_ov = q_ov_np @ c_ov
-        res_ov = y_ov_m - q_ov_m @ c_ov
-        sigma2_ov = float(np.dot(res_ov, res_ov)) / max(float(n_ov - 3), 1.0)
-        v_ov_t = sp_linalg.solve_triangular(chol_ov, q_ov_np.T, lower=True, check_finite=False)
-        err_ov = np.sqrt(np.maximum(sigma2_ov * np.sum(v_ov_t * v_ov_t, axis=0), 0.0))
-    else:
-        b1d_ov = np.full(30, b1d_sci[-1], dtype=np.float64)
-        err_ov = np.full(30, err_sci[-1], dtype=np.float64)
-    return np.concatenate([b1d_sci, b1d_ov]), np.concatenate([err_sci, err_ov])
+
+    return (
+        np.broadcast_to(b1d_sci_last[:, None], (m_cad, 30)).copy(),
+        np.broadcast_to(err_sci_last[:, None], (m_cad, 30)).copy(),
+    )
 
 
-@jax.jit
-def _fit_onedblack_legendre_jit(
-    tv_debiased_adu: jax.Array, q_sci: jax.Array, q_ov: jax.Array
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """JIT-compiled 64-bit orthonormal Legendre 1D-black solver for ``(N_c, 2078, 11)``."""
-    v_clean = tv_debiased_adu[:, :, 3:10]
-    abs_dev = jnp.abs(v_clean - jnp.nanmedian(v_clean, axis=2, keepdims=True))
-    row_mad = 1.4826 * jnp.nanmedian(abs_dev, axis=2, keepdims=True)
-    global_mad = 1.4826 * jnp.nanmedian(abs_dev, axis=(1, 2), keepdims=True)
-    sigma_row = jnp.maximum(row_mad, jnp.maximum(global_mad, 1e-6))
+def _cswap(a: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Array]:
+    return jnp.minimum(a, b), jnp.maximum(a, b)
 
-    valid_pix = jnp.isfinite(v_clean) & (abs_dev <= 5.0 * sigma_row)
-    use_pix = jnp.where(jnp.any(valid_pix, axis=2, keepdims=True), valid_pix, jnp.isfinite(v_clean))
+
+def _sort_tuple_3(v: jax.Array, fin: jax.Array) -> tuple[jax.Array, ...]:
+    """Exact 3-comparator sorting network along last axis of length 3 (+inf for NaN)."""
+    a0, a1, a2 = (jnp.where(fin[..., i], v[..., i], jnp.inf) for i in range(3))
+    a0, a1 = _cswap(a0, a1)
+    a1, a2 = _cswap(a1, a2)
+    a0, a1 = _cswap(a0, a1)
+    return (a0, a1, a2)
+
+
+def _sort_tuple_7(v: jax.Array, fin: jax.Array) -> tuple[jax.Array, ...]:
+    """Exact 16-comparator Bose-Nelson sorting network along last axis of length 7."""
+    a0, a1, a2, a3, a4, a5, a6 = (jnp.where(fin[..., i], v[..., i], jnp.inf) for i in range(7))
+    a1, a2 = _cswap(a1, a2)
+    a3, a4 = _cswap(a3, a4)
+    a5, a6 = _cswap(a5, a6)
+    a0, a2 = _cswap(a0, a2)
+    a3, a5 = _cswap(a3, a5)
+    a4, a6 = _cswap(a4, a6)
+    a0, a1 = _cswap(a0, a1)
+    a4, a5 = _cswap(a4, a5)
+    a2, a6 = _cswap(a2, a6)
+    a0, a4 = _cswap(a0, a4)
+    a1, a5 = _cswap(a1, a5)
+    a0, a3 = _cswap(a0, a3)
+    a2, a5 = _cswap(a2, a5)
+    a1, a3 = _cswap(a1, a3)
+    a2, a4 = _cswap(a2, a4)
+    a2, a3 = _cswap(a2, a3)
+    return (a0, a1, a2, a3, a4, a5, a6)
+
+
+def _sort_tuple_9(v: jax.Array, fin: jax.Array) -> tuple[jax.Array, ...]:
+    """Exact 25-comparator sorting network along last axis of length 9."""
+    a0, a1, a2, a3, a4, a5, a6, a7, a8 = (
+        jnp.where(fin[..., i], v[..., i], jnp.inf) for i in range(9)
+    )
+    a0, a1 = _cswap(a0, a1)
+    a3, a4 = _cswap(a3, a4)
+    a6, a7 = _cswap(a6, a7)
+    a1, a2 = _cswap(a1, a2)
+    a4, a5 = _cswap(a4, a5)
+    a7, a8 = _cswap(a7, a8)
+    a0, a1 = _cswap(a0, a1)
+    a3, a4 = _cswap(a3, a4)
+    a6, a7 = _cswap(a6, a7)
+    a0, a3 = _cswap(a0, a3)
+    a3, a6 = _cswap(a3, a6)
+    a0, a3 = _cswap(a0, a3)
+    a1, a4 = _cswap(a1, a4)
+    a4, a7 = _cswap(a4, a7)
+    a1, a4 = _cswap(a1, a4)
+    a2, a5 = _cswap(a2, a5)
+    a5, a8 = _cswap(a5, a8)
+    a2, a5 = _cswap(a2, a5)
+    a1, a3 = _cswap(a1, a3)
+    a5, a7 = _cswap(a5, a7)
+    a2, a6 = _cswap(a2, a6)
+    a4, a6 = _cswap(a4, a6)
+    a2, a4 = _cswap(a2, a4)
+    a2, a3 = _cswap(a2, a3)
+    a5, a6 = _cswap(a5, a6)
+    return (a0, a1, a2, a3, a4, a5, a6, a7, a8)
+
+
+def _select_nanmedian_from_sorted(cols: tuple[jax.Array, ...], n_fin: jax.Array) -> jax.Array:
+    """Select exact ``nanmedian`` from ascending sorted register tuple ``cols``."""
+    out = jnp.full_like(cols[0], jnp.nan)
+    for k in range(1, len(cols) + 1):
+        lo = (k - 1) // 2
+        hi = k // 2
+        val = cols[lo] if lo == hi else 0.5 * (cols[lo] + cols[hi])
+        out = jnp.where(n_fin == k, val, out)
+    return out
+
+
+def _med_and_mad_from_sorted_3(
+    cols: tuple[jax.Array, ...], n_fin: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Exact nanmedian and raw MAD from ascending sorted 3-tuple (zero second sort)."""
+    a0, a1, a2 = cols
+    pairs = (
+        (a0, jnp.zeros_like(a0)),
+        (0.5 * (a0 + a1), 0.5 * (a1 - a0)),
+        (a1, jnp.minimum(a1 - a0, a2 - a1)),
+    )
+    med = jnp.full_like(a0, jnp.nan)
+    mad = jnp.full_like(a0, jnp.nan)
+    for k, (mk, dk) in enumerate(pairs, start=1):
+        cond = n_fin == k
+        med = jnp.where(cond, mk, med)
+        mad = jnp.where(cond, dk, mad)
+    return med, mad
+
+
+def _med_and_mad_from_sorted_7(
+    cols: tuple[jax.Array, ...], n_fin: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Exact nanmedian and raw MAD from ascending sorted 7-tuple (zero second sort)."""
+    a0, a1, a2, a3, a4, a5, a6 = cols
+    m4 = 0.5 * (a1 + a2)
+    m5 = a2
+    m6 = 0.5 * (a2 + a3)
+    m7 = a3
+    l5_0, l5_1, r5_0, r5_1 = m5 - a1, m5 - a0, a3 - m5, a4 - m5
+    l6_1, l6_2, r6_1, r6_2 = m6 - a1, m6 - a0, a4 - m6, a5 - m6
+    l7_0, l7_1, l7_2 = m7 - a2, m7 - a1, m7 - a0
+    r7_0, r7_1, r7_2 = a4 - m7, a5 - m7, a6 - m7
+    pairs = (
+        (a0, jnp.zeros_like(a0)),
+        (0.5 * (a0 + a1), 0.5 * (a1 - a0)),
+        (a1, jnp.minimum(a1 - a0, a2 - a1)),
+        (m4, 0.5 * (0.5 * (a2 - a1) + jnp.minimum(m4 - a0, a3 - m4))),
+        (m5, jnp.minimum(jnp.minimum(l5_1, r5_1), jnp.maximum(l5_0, r5_0))),
+        (
+            m6,
+            0.5
+            * (
+                jnp.minimum(l6_1, r6_1)
+                + jnp.minimum(jnp.minimum(l6_2, r6_2), jnp.maximum(l6_1, r6_1))
+            ),
+        ),
+        (
+            m7,
+            jnp.minimum(
+                jnp.minimum(l7_2, r7_2),
+                jnp.minimum(jnp.maximum(l7_1, r7_0), jnp.maximum(l7_0, r7_1)),
+            ),
+        ),
+    )
+    med = jnp.full_like(a0, jnp.nan)
+    mad = jnp.full_like(a0, jnp.nan)
+    for k, (mk, dk) in enumerate(pairs, start=1):
+        cond = n_fin == k
+        med = jnp.where(cond, mk, med)
+        mad = jnp.where(cond, dk, mad)
+    return med, mad
+
+
+def _med_and_row_mad_axis2(
+    v: jax.Array, fin: jax.Array, n_fin: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    w = v.shape[2]
+    if w == 7:
+        med, raw_mad = _med_and_mad_from_sorted_7(_sort_tuple_7(v, fin), n_fin)
+        return med, 1.4826 * raw_mad
+    if w == 3:
+        med, raw_mad = _med_and_mad_from_sorted_3(_sort_tuple_3(v, fin), n_fin)
+        return med, 1.4826 * raw_mad
+    if w == 9:
+        med = _select_nanmedian_from_sorted(_sort_tuple_9(v, fin), n_fin)
+        abs_dev = jnp.abs(v - med[..., None])
+        return med, 1.4826 * _select_nanmedian_from_sorted(_sort_tuple_9(abs_dev, fin), n_fin)
+    med = jnp.nanmedian(v, axis=2)
+    return med, 1.4826 * jnp.nanmedian(jnp.abs(v - med[..., None]), axis=2)
+
+
+def _fit_onedblack_legendre_core(
+    v_clean: jax.Array, q_sci: jax.Array, q_ov: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Core 64-bit orthonormal Legendre 1D-black solver for ``(N_c, 2078, W)``."""
+    fin = jnp.isfinite(v_clean)
+    n_fin = jnp.sum(fin, axis=2)
+    med, row_mad = _med_and_row_mad_axis2(v_clean, fin, n_fin)
+    abs_dev = jnp.abs(v_clean - med[..., None])
+    global_mad = jnp.nanmedian(row_mad, axis=1, keepdims=True)
+    row_mad_safe = jnp.where(jnp.isfinite(row_mad), row_mad, 0.0)
+    global_mad_safe = jnp.where(jnp.isfinite(global_mad), global_mad, 0.0)
+    sigma_row = jnp.maximum(row_mad_safe, jnp.maximum(global_mad_safe, 1e-6))[..., None]
+
+    valid_pix = fin & (abs_dev <= 5.0 * sigma_row)
+    use_pix = jnp.where(jnp.any(valid_pix, axis=2, keepdims=True), valid_pix, fin)
     count_pix = jnp.sum(use_pix, axis=2)
     y_all = jnp.where(
         count_pix > 0,
@@ -615,8 +857,9 @@ def _fit_onedblack_legendre_jit(
     y_sci_raw, y_ov_raw = y_all[:, :2048], y_all[:, 2048:2078]
     m_sci, m_ov = jnp.isfinite(y_sci_raw), jnp.isfinite(y_ov_raw)
     n_fin_sci = jnp.sum(m_sci, axis=1)
-    cad_valid = n_fin_sci >= 64
-    needs_repair = cad_valid & ((n_fin_sci < 2048) | (jnp.sum(m_ov, axis=1) < 30))
+    cad_valid = n_fin_sci >= 8
+    needs_sci_repair = cad_valid & (n_fin_sci < 2048)
+    needs_ov_repair = cad_valid & (jnp.sum(m_ov, axis=1) < 30)
 
     y_sci = jnp.where(m_sci, y_sci_raw, 0.0)
     coeffs = y_sci @ q_sci
@@ -651,27 +894,119 @@ def _fit_onedblack_legendre_jit(
         jnp.where(cad_valid[:, None], jnp.concatenate([b1d_sci, b1d_ov], axis=1), jnp.nan),
         jnp.where(cad_valid[:, None], jnp.concatenate([err_sci, err_ov], axis=1), jnp.nan),
         y_all,
-        needs_repair,
+        jnp.where(cad_valid, sigma2_sci, jnp.nan),
+        needs_sci_repair,
+        needs_ov_repair,
     )
+
+
+@jax.jit
+def _fit_onedblack_legendre_jit(
+    v_clean: jax.Array, q_sci: jax.Array, q_ov: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """JIT-compiled 64-bit orthonormal Legendre 1D-black solver for ``(N_c, 2078, W)``."""
+    return _fit_onedblack_legendre_core(v_clean, q_sci, q_ov)
+
+
+@jax.jit
+def _fit_onedblack_legendre_inner7_jit(
+    tv_11col: jax.Array, q_sci: jax.Array, q_ov: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Zero-copy contiguous 11-column entry point slicing ``3:10`` inside XLA."""
+    return _fit_onedblack_legendre_core(tv_11col[:, :, 3:10], q_sci, q_ov)
+
+
+def _select_tv_clean_columns(tv_padded_adu: np.ndarray) -> np.ndarray | None:
+    """Return ``None`` to use zero-copy ``3:10`` in JIT, else selected ``(N_c, 2078, W)`` array."""
+    # Fast strided check: if every cadence already has >= 3 finite inner cols on every 32nd row,
+    # it is guaranteed to have >= 3 finite inner cols overall without scanning all 2,078 rows.
+    sample_inner = np.sum(np.any(np.isfinite(tv_padded_adu[:, ::32, 3:10]), axis=1), axis=1)
+    if np.all(sample_inner >= 3):
+        return None
+
+    v_wide = tv_padded_adu[:, :, 2:11]
+    fin_wide_cols = np.any(np.isfinite(v_wide), axis=1)  # (N_c, 9)
+    n_inner_cols = np.sum(fin_wide_cols[:, 1:8], axis=1)
+    has_any_wide = np.any(fin_wide_cols, axis=1)
+    use_inner_only = n_inner_cols >= 3
+
+    # Fast path 1 (2-min): every non-empty cadence has >= 3 finite cols in 3:10 -> zero-copy 3:10
+    if not np.any(has_any_wide) or np.all(use_inner_only[has_any_wide]):
+        return None
+
+    # Fast path 2 (20-s): no cadence uses inner-only AND <= 3 cols active across chunk -> W=3
+    active_cols = np.flatnonzero(np.any(fin_wide_cols, axis=0))
+    if (not np.any(use_inner_only)) and 0 < len(active_cols) <= 3:
+        if len(active_cols) == 3:
+            return np.ascontiguousarray(v_wide[:, :, active_cols])
+        buf = np.full((v_wide.shape[0], v_wide.shape[1], 3), np.nan, dtype=np.float64)
+        buf[:, :, : len(active_cols)] = v_wide[:, :, active_cols]
+        return buf
+
+    # General mixed-cadence fallback -> W=9, masking cols 2 & 10 on inner-only cadences
+    if np.any(use_inner_only):
+        out = v_wide.copy()
+        out[use_inner_only, :, 0] = np.nan
+        out[use_inner_only, :, 8] = np.nan
+        return out
+    return np.ascontiguousarray(v_wide)
 
 
 @in_float64
 def _fit_onedblack_static_chunk(tv_padded_adu: Any) -> tuple[np.ndarray, np.ndarray]:
-    b1d, err, y_all, needs_repair = _fit_onedblack_legendre_jit(
-        tv_padded_adu,
-        jnp.asarray(_LEGENDRE_Q_SCI_NP, dtype=jnp.float64),
-        jnp.asarray(_LEGENDRE_Q_OV_NP, dtype=jnp.float64),
-    )
-    b1d_np = np.asarray(b1d, dtype=np.float64)
-    err_np = np.asarray(err, dtype=np.float64)
-    repair_mask = np.asarray(needs_repair, dtype=bool)
-    if np.any(repair_mask):
-        b1d_np, err_np = b1d_np.copy(), err_np.copy()
-        y_all_np = np.asarray(y_all, dtype=np.float64)
-        for idx in np.flatnonzero(repair_mask):
-            b1d_np[int(idx)], err_np[int(idx)] = _repair_partial_onedblack_cadence(
-                y_all_np[int(idx)], _LEGENDRE_Q_SCI_NP, _LEGENDRE_Q_OV_NP
-            )
+    arr_np = np.asarray(tv_padded_adu, dtype=np.float64)
+    v_clean_np = _select_tv_clean_columns(arr_np)
+    q_sci_j = jnp.asarray(_LEGENDRE_Q_SCI_NP, dtype=jnp.float64)
+    q_ov_j = jnp.asarray(_LEGENDRE_Q_OV_NP, dtype=jnp.float64)
+    if v_clean_np is None:
+        b1d, err, y_all, sigma2_sci, needs_sci, needs_ov = _fit_onedblack_legendre_inner7_jit(
+            arr_np, q_sci_j, q_ov_j
+        )
+    else:
+        b1d, err, y_all, sigma2_sci, needs_sci, needs_ov = _fit_onedblack_legendre_jit(
+            v_clean_np, q_sci_j, q_ov_j
+        )
+    b1d_np = np.array(b1d, dtype=np.float64, copy=True)
+    err_np = np.array(err, dtype=np.float64, copy=True)
+    sci_mask = np.asarray(needs_sci, dtype=bool)
+    ov_mask = np.asarray(needs_ov, dtype=bool)
+
+    if np.any(sci_mask) or np.any(ov_mask):
+        sigma2_sci_np = np.array(sigma2_sci, dtype=np.float64, copy=True)
+
+        if np.any(sci_mask):
+            y_sci_all = np.asarray(y_all[:, :2048], dtype=np.float64)
+            m_sci_all = np.isfinite(y_sci_all)
+            rem = np.flatnonzero(sci_mask)
+            while len(rem) > 0:
+                m_base = m_sci_all[rem[0]]
+                same = np.all(m_sci_all[rem] == m_base[None, :], axis=1)
+                grp = rem[same]
+                b_s, e_s, s2_s = _solve_masked_sci_group(y_sci_all[grp], m_base)
+                b1d_np[grp, :2048] = b_s
+                err_np[grp, :2048] = e_s
+                sigma2_sci_np[grp] = s2_s
+                rem = rem[~same]
+
+        if np.any(ov_mask):
+            y_ov_all = np.asarray(y_all[:, 2048:2078], dtype=np.float64)
+            m_ov_all = np.isfinite(y_ov_all)
+            rem = np.flatnonzero(ov_mask)
+            while len(rem) > 0:
+                m_base = m_ov_all[rem[0]]
+                same = np.all(m_ov_all[rem] == m_base[None, :], axis=1)
+                grp = rem[same]
+                b_o, e_o = _solve_masked_ov_group(
+                    y_ov_all[grp],
+                    m_base,
+                    sigma2_sci_np[grp],
+                    b1d_np[grp, 2047],
+                    err_np[grp, 2047],
+                )
+                b1d_np[grp, 2048:2078] = b_o
+                err_np[grp, 2048:2078] = e_o
+                rem = rem[~same]
+
     return b1d_np, err_np
 
 
@@ -693,13 +1028,15 @@ def fit_onedblack_legendre(tv_debiased_adu: Any) -> tuple[np.ndarray, np.ndarray
     b1d_out = np.empty((n_c, 2078), dtype=np.float64)
     err_out = np.empty((n_c, 2078), dtype=np.float64)
     step = _ONEDBLACK_CAD_BUCKETS[-1]
-    buf = np.empty((step, 2078, 11), dtype=np.float64)
+    buf: np.ndarray | None = None
     for t0 in range(0, n_c, step):
         t1 = min(t0 + step, n_c)
         m = t1 - t0
         if m == step:
             b_c, e_c = _fit_onedblack_static_chunk(arr[t0:t1])
         else:
+            if buf is None:
+                buf = np.empty((step, 2078, 11), dtype=np.float64)
             buf[:m], buf[m:] = arr[t0:t1], np.nan
             b_c, e_c = _fit_onedblack_static_chunk(buf)
         b1d_out[t0:t1], err_out[t0:t1] = b_c[:m], e_c[:m]
@@ -2019,8 +2356,15 @@ def _load_output_collateral(
 
         good_sm = sm_matched & ctx.quality_mask
         sm_sat_512 = np.any(sm_sat_cad[good_sm] if np.any(good_sm) else sm_sat_cad, axis=0)
+        sm_finite_512 = np.any(
+            np.isfinite(sm_512[good_sm] if np.any(good_sm) else sm_512), axis=0
+        )
         cols_512 = np.arange(512)
-        off_mask = ((cols_512 < sm_c0 - 10) | (cols_512 >= sm_c1 + 10)) & (~sm_sat_512)
+        off_mask = (
+            ((cols_512 < sm_c0 - 10) | (cols_512 >= sm_c1 + 10))
+            & (~sm_sat_512)
+            & sm_finite_512
+        )
         n_off = int(np.sum(off_mask))
         if n_off >= 8:
             with warnings.catch_warnings():

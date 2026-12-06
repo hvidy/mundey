@@ -516,6 +516,125 @@ def read_collateral_headers_and_index(
     return hdr0, hdr1, time, cadenceno
 
 
+_PIXELLIST_TVCS_DEFAULTS: dict[str, int] = {"A": 2093, "B": 2104, "C": 2115, "D": 2126}
+_PIXELLIST_SCCS_DEFAULTS: dict[str, int] = {"A": 45, "B": 557, "C": 1069, "D": 1581}
+
+
+def _infer_pixellist_output(
+    hdu1: fits.BinTableHDU,
+    hdr0: fits.Header,
+    pix_hdu: fits.BinTableHDU,
+    p_col: np.ndarray,
+) -> str:
+    """Infer TESS CCD output letter (``'A'..'D'``) for a sparse ``PIXELLIST`` table."""
+    for hdr in (hdu1.header, hdr0):
+        raw_out = hdr.get("CCD_OUT")
+        if isinstance(raw_out, str) and raw_out.strip().upper() in _PIXELLIST_TVCS_DEFAULTS:
+            return raw_out.strip().upper()
+
+    for ext_name in (hdu1.name, pix_hdu.name):
+        name_u = str(ext_name or "").strip().upper()
+        for out in ("A", "B", "C", "D"):
+            if name_u.endswith(f"_{out}"):
+                return out
+
+    if len(p_col) > 0:
+        col_ranges = (
+            ("A", ((45, 556), (2093, 2103))),
+            ("B", ((557, 1068), (2104, 2114))),
+            ("C", ((1069, 1580), (2115, 2125))),
+            ("D", ((1581, 2092), (2126, 2136))),
+        )
+        for out, bounds in col_ranges:
+            in_out = np.zeros(len(p_col), dtype=bool)
+            for lo, hi in bounds:
+                in_out |= (p_col >= lo) & (p_col <= hi)
+            if np.all(in_out):
+                return out
+
+    raise ValueError(
+        "Could not infer TESS CCD output ('A'..'D') for sparse PIXELLIST collateral table "
+        f"(HDU[1] name={hdu1.name!r}, PIXELCOL range="
+        f"{(int(p_col.min()), int(p_col.max())) if len(p_col) > 0 else 'empty'})."
+    )
+
+
+def _resolve_pixellist_scatter(
+    hdul: fits.HDUList,
+    raw_colname: str,
+    n_pix: int,
+) -> tuple[int, int, np.ndarray, np.ndarray]:
+    """Resolve dense target shape and 0-based ``(r_idx, c_idx)`` for a sparse 1D collateral HDU."""
+    raw_upper = raw_colname.upper()
+    is_tvcol = "TVCOL" in raw_upper
+    is_smrow = "SMROW" in raw_upper
+    if not (is_tvcol or is_smrow):
+        raise ValueError(
+            f"Unsupported sparse collateral column {raw_colname!r}; expected 'TVCOL' or 'SMROW'."
+        )
+
+    preferred_prefix = "TVCOLPIXELLIST" if is_tvcol else "SMROWPIXELLIST"
+    pix_hdu: fits.BinTableHDU | None = None
+    for hdu in hdul[2:]:
+        if isinstance(hdu, fits.BinTableHDU) and str(hdu.name or "").strip().upper().startswith(
+            preferred_prefix
+        ):
+            pix_hdu = hdu
+            break
+
+    if pix_hdu is None:
+        for hdu in hdul[2:]:
+            if not isinstance(hdu, fits.BinTableHDU):
+                continue
+            col_names = {c.upper() for c in (hdu.columns.names or ())}
+            if {"PIXELCOL", "PIXELROW"}.issubset(col_names) and len(hdu.data) == n_pix:
+                pix_hdu = hdu
+                break
+
+    if pix_hdu is None:
+        raise ValueError(
+            f"Sparse 1D collateral column {raw_colname!r} (n_pix={n_pix}) requires a "
+            f"{preferred_prefix} (or PIXELCOL/PIXELROW) BinTableHDU extension."
+        )
+
+    col_names = {c.upper() for c in (pix_hdu.columns.names or ())}
+    if not {"PIXELCOL", "PIXELROW"}.issubset(col_names):
+        raise ValueError(
+            f"PIXELLIST extension {pix_hdu.name!r} is missing required PIXELCOL/PIXELROW columns."
+        )
+    if len(pix_hdu.data) != n_pix:
+        raise ValueError(
+            f"PIXELLIST extension {pix_hdu.name!r} has {len(pix_hdu.data)} rows, "
+            f"expected {n_pix} to match {raw_colname!r}."
+        )
+
+    hdu1 = hdul[1]
+    p_col = np.asarray(pix_hdu.data["PIXELCOL"], dtype=np.int64)
+    p_row = np.asarray(pix_hdu.data["PIXELROW"], dtype=np.int64)
+    out = _infer_pixellist_output(hdu1, hdul[0].header, pix_hdu, p_col)
+
+    if is_tvcol:
+        target_ny, target_nx = 2078, 11
+        col0_1based = int(hdu1.header.get(f"TVCS{out}", _PIXELLIST_TVCS_DEFAULTS[out]))
+        row0_1based = 1
+    else:
+        target_ny, target_nx = 10, 512
+        col0_1based = int(hdu1.header.get(f"SCCS{out}", _PIXELLIST_SCCS_DEFAULTS[out]))
+        row0_1based = int(hdu1.header.get("SMROWS", 2059))
+
+    r_idx = p_row - row0_1based
+    c_idx = p_col - col0_1based
+    valid = (r_idx >= 0) & (r_idx < target_ny) & (c_idx >= 0) & (c_idx < target_nx)
+    if not np.all(valid):
+        bad_n = int(np.sum(~valid))
+        raise ValueError(
+            f"{bad_n}/{len(r_idx)} PIXELLIST coordinates fall outside target shape "
+            f"({target_ny}, {target_nx}) for {raw_colname!r} output {out} "
+            f"(row0={row0_1based}, col0={col0_1based})."
+        )
+    return target_ny, target_nx, r_idx, c_idx
+
+
 def iter_collateral_chunks(
     col_path: str | os.PathLike[str],
     raw_colname: str,
@@ -523,7 +642,12 @@ def iter_collateral_chunks(
     chunk_rows: int = DEFAULT_CHUNK_ROWS,
     row_indices: np.ndarray | None = None,
 ) -> Iterator[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]]:
-    """Stream ``TSCALn``/``TZEROn`` collateral tables in ``chunk_rows`` slices (< 2 GB RSS)."""
+    """Stream ``TSCALn``/``TZEROn`` collateral tables in ``chunk_rows`` slices (< 2 GB RSS).
+
+    Automatically scatters sparse 1D 20-second (``-a_fast-col.fits``) ``PIXELLIST``
+    collateral tables into dense ``(B, 2078, 11)`` (``TVCOL``) or ``(B, 10, 512)``
+    (``SMROW``) ``float64`` arrays with ``NaN`` at untelemetered pixels.
+    """
     if chunk_rows <= 0:
         raise ValueError(f"chunk_rows must be positive, got {chunk_rows}.")
 
@@ -544,6 +668,11 @@ def iter_collateral_chunks(
                     bzero = float(col_def.bzero) if col_def.bzero is not None else 0.0
                     scaled_null = bscale * float(tnull_val) + bzero
                 break
+
+        scatter_plan: tuple[int, int, np.ndarray, np.ndarray] | None = None
+        raw_sub_shape = data.dtype[raw_colname].shape
+        if len(raw_sub_shape) == 1:
+            scatter_plan = _resolve_pixellist_scatter(hdul, raw_colname, int(raw_sub_shape[0]))
 
         needed = (
             np.unique(np.asarray(row_indices, dtype=np.int64))
@@ -569,6 +698,14 @@ def iter_collateral_chunks(
             if np.any(bad):
                 raw_f64 = raw_f64.copy()
                 raw_f64[bad] = np.nan
+
+            if raw_f64.ndim == 2:
+                if scatter_plan is None:
+                    scatter_plan = _resolve_pixellist_scatter(hdul, raw_colname, raw_f64.shape[1])
+                target_ny, target_nx, r_idx, c_idx = scatter_plan
+                dense = np.full((t1 - t0, target_ny, target_nx), np.nan, dtype=np.float64)
+                dense[:, r_idx, c_idx] = raw_f64
+                raw_f64 = dense
 
             yield t0, t1, time_chunk, cad_chunk, raw_f64
 
