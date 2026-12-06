@@ -4,7 +4,8 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=8G
-#SBATCH --tmp=25G
+# Swinburne NT trevor internet nodes cap $JOBFS around ~20 GB (proven live on jobs 22349216..22349223).
+#SBATCH --tmp=15G
 #SBATCH --time=01:00:00
 #SBATCH --array=0-15%4
 #SBATCH --output=/aphid/scratch-3month/%u/logs/%x-%A_%a.out
