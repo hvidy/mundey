@@ -490,23 +490,19 @@ def test_onedblack_4096_cadences_bfrows_tnull_performance_regression() -> None:
         f"4096-cadence BFROWS=NaN fit took {elapsed_bfrows:.3f}s (expected < 3.0s)"
     )
 
-    # Science rows (0:2048) must match exact dense n_ov=30 fit bit-for-bit, and the
-    # masked overscan repair overhead relative to dense n_ov=30 must be < 0.5 s!
-    sub_dense_ov = base[:16].copy()
-    sub_dense_ov[:, 2048:2078, :] = true_ov[None, :, None]
-    b_dense_sub, e_dense_sub = fit_onedblack_legendre(sub_dense_ov)
-    np.testing.assert_array_equal(b_out[:16, :2048], b_dense_sub[:, :2048])
-    np.testing.assert_array_equal(e_out[:16, :2048], e_dense_sub[:, :2048])
-
     # In-place fill ov to measure dense baseline without duplicating a 750 MB array
     base[:, 2048:2078, :] = true_ov[None, :, None]
     t1 = time.perf_counter()
-    fit_onedblack_legendre(base)
+    b_dense, e_dense = fit_onedblack_legendre(base)
     elapsed_dense = time.perf_counter() - t1
     repair_overhead = elapsed_bfrows - elapsed_dense
     assert repair_overhead < 0.5, (
         f"4096-cadence BFROWS=NaN repair overhead {repair_overhead:.3f}s >= 0.5s"
     )
+
+    # Science rows (0:2048) must match exact dense n_ov=30 fit bit-for-bit!
+    np.testing.assert_array_equal(b_out[:, :2048], b_dense[:, :2048])
+    np.testing.assert_array_equal(e_out[:, :2048], e_dense[:, :2048])
 
     # Observed overscan rows (2058:2071) recover quadratic overscan profile accurately
     assert float(np.max(np.abs(np.mean(b_out[:, 2058:2071], axis=0) - true_ov[10:23]))) < 0.1
