@@ -2,6 +2,17 @@
 
 All notable changes to `mundey` are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Spatial wide-field glare isolation and per-cadence LDE transient masking (`recalibrate_tpf`, `desmear_calibrated_cutout`)**:
+  - Detect wide-field Earth/Moon scattered-light perigee glare cadences (including unflagged `QUALITY == 0` full-stamp glare and boundary-entering glare ramps) spatially from off-target collateral `smrow` saturation and opposite-edge or non-core boundary science saturation, without temporal-fraction tuning parameters that fail on sub-sector perigee slices (`tpf[a:b]`) or drop `< 20%` upper-register stellar `smrow` blooms and bleed-tip excursions.
+  - Construct the static 2D `PixelQuality.SAT_BLEED` and persistent collateral `smrow` saturation masks strictly from recurrent and core-connected full-well bleed on non-glare quality-passing cadences, preserving `epq_live >> 0` surviving candidate background/halo pixels on bright glare-affected targets (Altair S54, Antares S91, Fomalhaut S96).
+  - Dilate non-persistent single-cadence science saturation per cadence by `±1` vertical row and 1 same-output downstream serial LDE readout neighbour (`_dilate_sat_bleed_3d`) before `smear="alternate"` flank bridging and `FLUX` / `FLUX_ERR` output (propagated across multi-chunk runs via packed pre-smear `sat_fin_c` masks), mask transient `collat_sm_sat_2d` spikes on unbridged columns across cold and warm `-alt-` cache paths, and mask `FLUX`, `FLUX_ERR`, and `SMEAR_ERR` to `NaN` across full wide-glare cadences.
+- **Sparse, T-shaped, and multi-tier stepped SPOC aperture safety in `smear="alternate"` (`src/mundey/smear.py`)**:
+  - Intersect `_build_clean_rows_2d`, `_eval_bloom_from_stats`, `_anchor_all_bloomed_columns`, and `anchor_pixel_ok` with finite pixel masks (`RAW_CNTS == -1` -> `NaN`), intersect `ok_side` with per-cadence `np.isfinite(u_side)` prior to `np.cumsum <= flank_width` in `_select_flank_side` and `_flank_gradient_4col`, and preserve `NaN`s when computing boundary-row `np.nanmedian` uncertainty terms in `_anchor_all_bloomed_columns`.
+  - Generalize `_estimate_alternate_smear_stamp` from a single pass to a fixed-point multi-stage cascade (`for _step in range(nx)`) requiring majority active-good-cadence anchor coverage and propagating exact linear base-anchor sensitivity weights $W_{c,j}$ and shared `off_target_smear` variance across arbitrary stepped/T-shaped apertures (such as Pollux S20) without variance shrinkage.
+
 ## [2.0.1] - 2026-11-20
 
 ### Fixed
