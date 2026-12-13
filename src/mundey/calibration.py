@@ -2078,50 +2078,193 @@ def _try_load_alt_caches(
     return True, sm_stamp, err_stamp, unres_cols, alt_all_matched
 
 
-_PERSISTENT_SAT_MIN_FRAC: float = 0.20
-_TRANSIENT_GLARE_CAD_FRAC: float = 0.25
-
-
-def _persistent_sat_mask(
-    sat_counts: np.ndarray,
-    fin_counts: np.ndarray,
-    *,
-    min_frac: float = _PERSISTENT_SAT_MIN_FRAC,
+def _dilate_sat_bleed_3d(
+    sat_3d: np.ndarray, col_outputs: tuple[str, ...]
 ) -> np.ndarray:
-    """Flag pixels or columns saturating on at least ``min_frac`` of finite good cadences."""
-    min_sat = np.maximum(1, np.ceil(float(min_frac) * fin_counts)).astype(np.int64)
-    return (fin_counts > 0) & (sat_counts >= min_sat)
+    """Dilate 3D per-cadence saturation ``(m, ny, nx)`` by ±1 row and downstream LDE readout."""
+    if not np.any(sat_3d):
+        return sat_3d
+    out = np.array(sat_3d, dtype=bool, copy=True)
+    _, ny, nx = sat_3d.shape
+    if ny > 1:
+        out[:, 1:, :] |= sat_3d[:, :-1, :]
+        out[:, :-1, :] |= sat_3d[:, 1:, :]
+    for c in range(nx):
+        if not np.any(sat_3d[:, :, c]):
+            continue
+        ch_out = col_outputs[c]
+        c_down = (c - 1) if OUTPUT_REVERSE_READOUT[ch_out] else (c + 1)
+        if 0 <= c_down < nx and col_outputs[c_down] == ch_out:
+            out[:, :, c_down] |= sat_3d[:, :, c]
+    return out
 
 
-def _build_transient_glare_mask_chunk(
-    e_chunk: np.ndarray,
-    sat_chunk: np.ndarray,
+def _detect_collat_glare_and_sat_512(
+    sm_sat_cad: np.ndarray,
+    sm_512: np.ndarray,
+    use_sm: np.ndarray,
+    sm_c0: int,
+    sm_c1: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Identify wide-field off-target collateral glare cadences and stationary ``sm_sat_512``."""
+    n_t = sm_512.shape[0]
+    cols_512 = np.arange(512)
+    left_far = cols_512 < (sm_c0 - 10)
+    right_far = cols_512 >= (sm_c1 + 10)
+    far_cols = left_far | right_far
+
+    sm_fin_use = np.isfinite(sm_512[use_sm]) if np.any(use_sm) else np.isfinite(sm_512)
+    sm_finite_512 = np.any(sm_fin_use, axis=0)
+    far_fin = far_cols & sm_finite_512
+    n_far_fin = int(np.sum(far_fin))
+
+    out_glare = np.zeros(n_t, dtype=bool)
+    if n_far_fin >= 4 and n_t > 0:
+        n_far_sat = np.sum(sm_sat_cad[:, far_fin], axis=1)
+        quiet_min = int(np.min(n_far_sat[use_sm])) if np.any(use_sm) else int(np.min(n_far_sat))
+        quiet_cads = (use_sm if np.any(use_sm) else np.ones(n_t, dtype=bool)) & (
+            n_far_sat == quiet_min
+        )
+        stat_far = np.zeros(512, dtype=bool)
+        if np.any(quiet_cads) and quiet_min < (n_far_fin // 2):
+            stat_raw = far_fin & np.any(sm_sat_cad[quiet_cads], axis=0)
+            stat_far = stat_raw.copy()
+            for sh in (1, 2):
+                stat_far[sh:] |= stat_raw[:-sh]
+                stat_far[:-sh] |= stat_raw[sh:]
+
+        nonstat_far = far_fin & (~stat_far)
+        n_ns = int(np.sum(nonstat_far))
+        if n_ns >= 4:
+            left_ns = left_far & nonstat_far
+            right_ns = right_far & nonstat_far
+            both_sides = (
+                np.any(sm_sat_cad[:, left_ns], axis=1) & np.any(sm_sat_cad[:, right_ns], axis=1)
+                if (np.any(left_ns) and np.any(right_ns))
+                else np.zeros(n_t, dtype=bool)
+            )
+            ns_cnt = np.sum(sm_sat_cad[:, nonstat_far], axis=1)
+            broad_ns = ns_cnt >= min(8, max(3, (n_ns + 1) // 2))
+            out_glare = both_sides | broad_ns
+
+    clean_sm = use_sm & (~out_glare)
+    if np.any(clean_sm):
+        fin_clean = np.isfinite(sm_512[clean_sm])
+        fin_cnt = np.sum(fin_clean, axis=0)
+        sat_cnt = np.sum(sm_sat_cad[clean_sm] & fin_clean, axis=0)
+        sm_sat_512 = (sat_cnt >= 2) | ((fin_cnt > 0) & (fin_cnt <= 2) & (sat_cnt >= 1))
+    else:
+        sm_sat_512 = np.zeros(512, dtype=bool)
+
+    return out_glare, sm_sat_512, sm_finite_512
+
+
+def _col_act_and_sheet_sat(
+    fin_3d: np.ndarray, sat_fin_3d: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return per-(cadence, column) active mask and >=75%-height sheet-saturation mask."""
+    n_fin = np.sum(fin_3d, axis=1)
+    n_sat = np.sum(sat_fin_3d, axis=1)
+    col_act = n_fin > 0
+    min_rows = np.maximum(1, np.ceil(0.75 * n_fin)).astype(np.int64)
+    return col_act, col_act & (n_sat >= min_rows)
+
+
+def _detect_science_wide_glare_pass1(
+    col_act_2d: np.ndarray, col_sheet_sat_2d: np.ndarray
+) -> np.ndarray:
+    """Detect single-frame wide-field stamp glare from boundary-touching sheet saturation."""
+    m, nx = col_act_2d.shape
+    if m == 0 or nx < 4:
+        return np.zeros(m, dtype=bool)
+    n_act = np.sum(col_act_2d, axis=1)
+    has4 = n_act >= 4
+    c_left = np.argmax(col_act_2d, axis=1)
+    c_right = (nx - 1) - np.argmax(col_act_2d[:, ::-1], axis=1)
+    rows_m = np.arange(m)
+    left_sat = col_sheet_sat_2d[rows_m, c_left]
+    right_sat = col_sheet_sat_2d[rows_m, c_right]
+    both_edges = has4 & ((c_right - c_left) >= 3) & left_sat & right_sat
+    half_cols = (
+        has4
+        & (left_sat | right_sat)
+        & (np.sum(col_sheet_sat_2d, axis=1) >= np.maximum(3, (n_act + 1) // 2))
+    )
+    return both_edges | half_cols
+
+
+def _refine_wide_glare_cadences(
+    col_act_2d: np.ndarray,
+    col_sheet_sat_2d: np.ndarray,
+    collat_glare_cad: np.ndarray,
+    good_cad: np.ndarray,
+) -> np.ndarray:
+    """Combine collateral glare, single-frame stamp glare, and boundary-entering glare ramps."""
+    n_tpf, nx = col_act_2d.shape
+    glare = collat_glare_cad | _detect_science_wide_glare_pass1(col_act_2d, col_sheet_sat_2d)
+    if nx < 6 or n_tpf == 0:
+        return glare
+    n_act = np.sum(col_act_2d, axis=1)
+    quiet = good_cad & (~glare) & (n_act > 0)
+    if not np.any(quiet):
+        return glare
+    n_quiet = int(np.sum(quiet))
+    core_cols = np.sum(col_sheet_sat_2d[quiet], axis=0) > (n_quiet // 2)
+    dil_core = core_cols.copy()
+    dil_core[1:] |= core_cols[:-1]
+    dil_core[:-1] |= core_cols[1:]
+
+    c_left = np.argmax(col_act_2d, axis=1)
+    c_right = (nx - 1) - np.argmax(col_act_2d[:, ::-1], axis=1)
+    rows_t = np.arange(n_tpf)
+    noncore_sat = col_sheet_sat_2d & (~dil_core)[None, :]
+    touches_noncore_edge = noncore_sat[rows_t, c_left] | noncore_sat[rows_t, c_right]
+    ramp_glare = (n_act >= 6) & touches_noncore_edge & (np.sum(noncore_sat, axis=1) >= 3)
+    return glare | ramp_glare
+
+
+def _recurrent_connected_raw_sat_2d(
+    sat_count_2d: np.ndarray, fin_count_2d: np.ndarray
+) -> np.ndarray:
+    """Build 2D stellar bleed core mask from recurrent and core-connected non-glare saturation."""
+    recurrent = (sat_count_2d >= 2) | (
+        (fin_count_2d > 0) & (fin_count_2d <= 2) & (sat_count_2d >= 1)
+    )
+    if not np.any(recurrent):
+        return recurrent
+    adj = _dilate_vertical_bool(recurrent, radius=1)
+    if recurrent.shape[1] > 1:
+        adj[:, 1:] |= recurrent[:, :-1]
+        adj[:, :-1] |= recurrent[:, 1:]
+    return recurrent | ((sat_count_2d >= 1) & adj)
+
+
+def _recurrent_sm_sat_cols(
+    collat_sm_sat_2d: np.ndarray,
+    collat_smear_stamp: np.ndarray,
+    clean_good: np.ndarray,
+) -> np.ndarray:
+    """Flag collateral smear columns with recurrent saturation on non-glare good cadences."""
+    if not np.any(clean_good):
+        return np.zeros(collat_sm_sat_2d.shape[1], dtype=bool)
+    fin_g = np.isfinite(collat_smear_stamp[clean_good])
+    fin_cnt = np.sum(fin_g, axis=0)
+    sat_cnt = np.sum(collat_sm_sat_2d[clean_good] & fin_g, axis=0)
+    return (sat_cnt >= 2) | ((fin_cnt > 0) & (fin_cnt <= 2) & (sat_cnt >= 1))
+
+
+def _build_transient_sci_mask_chunk(
+    sat_fin_c: np.ndarray,
     raw_sat_2d: np.ndarray,
-    *,
-    collat_sm_sat_c: np.ndarray | None = None,
-    collat_sm_sat_cols: np.ndarray | None = None,
-    glare_cad_frac: float = _TRANSIENT_GLARE_CAD_FRAC,
+    col_outputs: tuple[str, ...],
+    wide_glare_c: np.ndarray,
 ) -> np.ndarray:
-    """Build 3D per-cadence mask ``(m, ny, nx)`` for transient non-persistent glare saturation."""
-    unsat_2d = ~raw_sat_2d
-    fin_unsat = np.isfinite(e_chunk) & unsat_2d[None, :, :]
-    transient_pix = sat_chunk & fin_unsat
-
-    n_fin_unsat = np.sum(fin_unsat, axis=(1, 2))
-    n_trans_sat = np.sum(transient_pix, axis=(1, 2))
-    min_glare_pix = np.maximum(1, np.ceil(float(glare_cad_frac) * n_fin_unsat)).astype(np.int64)
-    full_glare_cad = (n_fin_unsat > 0) & (n_trans_sat >= min_glare_pix)
-
-    mask_3d = transient_pix | full_glare_cad[:, None, None]
-    if collat_sm_sat_c is not None and collat_sm_sat_cols is not None:
-        unsat_sm_cols = ~collat_sm_sat_cols
-        trans_sm = collat_sm_sat_c & unsat_sm_cols[None, :]
-        n_unsat_cols = int(np.sum(unsat_sm_cols))
-        if n_unsat_cols > 0:
-            min_glare_cols = max(1, int(np.ceil(float(glare_cad_frac) * n_unsat_cols)))
-            sm_glare_cad = np.sum(trans_sm, axis=1) >= min_glare_cols
-            mask_3d |= trans_sm[:, None, :] | sm_glare_cad[:, None, None]
-    return mask_3d
+    """Dilate non-persistent science saturation by ±1 row & LDE neighbour, plus wide glare."""
+    non_pers = sat_fin_c & (~raw_sat_2d)[None, :, :]
+    dilated = _dilate_sat_bleed_3d(non_pers, col_outputs)
+    if np.any(wide_glare_c):
+        return dilated | wide_glare_c[:, None, None]
+    return dilated
 
 
 @dataclass
@@ -2408,11 +2551,10 @@ def _load_output_collateral(
             if np.any(good_sm)
             else (sm_matched if np.any(sm_matched) else np.ones(ctx.n_tpf, dtype=bool))
         )
-        sm_fin_512 = np.isfinite(sm_512[use_sm])
-        sm_fin_counts = np.sum(sm_fin_512, axis=0)
-        sm_sat_counts = np.sum(sm_sat_cad[use_sm] & sm_fin_512, axis=0)
-        sm_sat_512 = _persistent_sat_mask(sm_sat_counts, sm_fin_counts)
-        sm_finite_512 = sm_fin_counts > 0
+        out_glare, sm_sat_512, sm_finite_512 = _detect_collat_glare_and_sat_512(
+            sm_sat_cad, sm_512, use_sm, sm_c0, sm_c1
+        )
+        collat_glare_cad |= out_glare
         cols_512 = np.arange(512)
         off_mask = (
             ((cols_512 < sm_c0 - 10) | (cols_512 >= sm_c1 + 10))
@@ -2424,9 +2566,6 @@ def _load_output_collateral(
             sm_off_all = sm_512[:, off_mask]
             err_off_all = sm_err_512[:, off_mask]
             sat_off = sm_sat_cad[:, off_mask]
-            min_glare_off = max(1, int(np.ceil(_TRANSIENT_GLARE_CAD_FRAC * n_off)))
-            collat_glare_cad |= np.sum(sat_off, axis=1) >= min_glare_off
-
             unsat_off = (~sat_off) & np.isfinite(sm_off_all)
             has_unsat = np.any(unsat_off, axis=1)
             sm_off_use = np.where(
@@ -2668,9 +2807,11 @@ def _scan_pass1_bloom(
     np.ndarray,
     np.ndarray,
     np.ndarray,
+    np.ndarray,
+    np.ndarray,
     tuple[np.ndarray, np.ndarray, np.ndarray] | None,
 ]:
-    """Stream chunks to accumulate persistent ``raw_sat_2d`` & exact 2D bloom stats."""
+    """Stream chunks to identify wide-field glare cadences, ``raw_sat_2d``, & 2D bloom stats."""
     sat_count_2d = np.zeros((ctx.ny, ctx.nx), dtype=np.int64)
     fin_count_2d = np.zeros((ctx.ny, ctx.nx), dtype=np.int64)
     any_fin_all_2d = np.zeros((ctx.ny, ctx.nx), dtype=bool)
@@ -2678,55 +2819,110 @@ def _scan_pass1_bloom(
     w_num = np.zeros((ctx.ny, ctx.nx), dtype=np.float64)
     n_pix_2d = np.zeros((ctx.ny, ctx.nx), dtype=np.int64)
     min_z_2d = np.full((ctx.ny, ctx.nx), np.inf, dtype=np.float64)
+    col_act_all = np.zeros((ctx.n_tpf, ctx.nx), dtype=bool)
+    col_sat_all = np.zeros((ctx.n_tpf, ctx.nx), dtype=bool)
+    ramp_cand_frames: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     single_chunk_cache: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
-    min_stamp_glare_cols = max(2, int(np.ceil(_TRANSIENT_GLARE_CAD_FRAC * ctx.nx)))
 
-    for t0 in range(0, ctx.n_tpf, chunk_rows):
-        t1 = min(t0 + chunk_rows, ctx.n_tpf)
-        e_c, sig_c, sat_c = _calibrate_presmear_chunk(ctx, out_params, combined_matched, t0, t1)
-        any_fin_all_2d |= np.any(np.isfinite(e_c), axis=0)
-        if ctx.n_tpf <= chunk_rows:
-            single_chunk_cache = (e_c, sig_c, sat_c)
-        gc = good_cad[t0:t1]
-        if np.any(gc):
-            e_g = e_c[gc]
-            fin_g = np.isfinite(e_g)
-            sat_g = sat_c[gc] & fin_g
-            fin_count_2d += np.sum(fin_g, axis=0)
-            sat_count_2d += np.sum(sat_g, axis=0)
-
-            glare_g = collat_glare_cad[t0:t1][gc]
-            sm_sat_g = collat_sm_sat_2d[t0:t1][gc]
-            sm_stamp_glare_g = (
-                np.sum(sm_sat_g, axis=1) >= min_stamp_glare_cols
-                if ctx.nx >= 4
-                else np.zeros(int(np.sum(gc)), dtype=bool)
-            )
-            sub_g = e_g - collat_smear_stamp[t0:t1][gc, None, :]
-            sig_g = sig_c[gc]
-            val_g = (
-                np.isfinite(sub_g)
-                & np.isfinite(sig_g)
-                & (~sat_g)
-                & (~glare_g[:, None, None])
-                & (~(sm_stamp_glare_g[:, None] & sm_sat_g)[:, None, :])
-            )
+    if ctx.n_tpf <= chunk_rows:
+        e_all, sig_all, sat_all = _calibrate_presmear_chunk(
+            ctx, out_params, combined_matched, 0, ctx.n_tpf
+        )
+        single_chunk_cache = (e_all, sig_all, sat_all)
+        fin_all = np.isfinite(e_all)
+        sat_fin_all = sat_all & fin_all
+        any_fin_all_2d = np.any(fin_all, axis=0)
+        col_act_all[:], col_sat_all[:] = _col_act_and_sheet_sat(fin_all, sat_fin_all)
+        wide_glare_cad = _refine_wide_glare_cadences(
+            col_act_all, col_sat_all, collat_glare_cad, good_cad
+        )
+        clean_good = good_cad & (~wide_glare_cad)
+        if np.any(clean_good):
+            fin_g = fin_all[clean_good]
+            sat_g = sat_fin_all[clean_good]
+            sm_sat_g = collat_sm_sat_2d[clean_good]
+            fin_count_2d = np.sum(fin_g, axis=0)
+            sat_count_2d = np.sum(sat_g, axis=0)
+            sub_g = e_all[clean_good] - collat_smear_stamp[clean_good, None, :]
+            sig_g = sig_all[clean_good]
+            val_g = np.isfinite(sub_g) & np.isfinite(sig_g) & (~sat_g) & (~sm_sat_g[:, None, :])
             sig_safe = np.maximum(np.where(val_g, sig_g, 1.0), 1e-6)
             wg = np.where(val_g, 1.0 / (sig_safe * sig_safe), 0.0)
-            w_sum += np.sum(wg, axis=0)
-            w_num += np.sum(np.where(val_g, wg * sub_g, 0.0), axis=0)
-            n_pix_2d += np.sum(val_g, axis=0)
+            w_sum = np.sum(wg, axis=0)
+            w_num = np.sum(np.where(val_g, wg * sub_g, 0.0), axis=0)
+            n_pix_2d = np.sum(val_g, axis=0)
             z_g = np.where(val_g, sub_g / sig_safe, np.inf)
-            min_z_2d = np.minimum(min_z_2d, np.min(z_g, axis=0))
+            min_z_2d = np.min(z_g, axis=0)
+    else:
+        for t0 in range(0, ctx.n_tpf, chunk_rows):
+            t1 = min(t0 + chunk_rows, ctx.n_tpf)
+            e_c, sig_c, sat_c = _calibrate_presmear_chunk(
+                ctx, out_params, combined_matched, t0, t1
+            )
+            fin_c = np.isfinite(e_c)
+            sat_fin_c = sat_c & fin_c
+            any_fin_all_2d |= np.any(fin_c, axis=0)
+            c_act, c_sat = _col_act_and_sheet_sat(fin_c, sat_fin_c)
+            col_act_all[t0:t1] = c_act
+            col_sat_all[t0:t1] = c_sat
+
+            glare_p1 = collat_glare_cad[t0:t1] | _detect_science_wide_glare_pass1(c_act, c_sat)
+            gc_clean = good_cad[t0:t1] & (~glare_p1)
+            if ctx.nx >= 6 and np.any(gc_clean):
+                cand_rel = np.flatnonzero(gc_clean & (np.sum(c_sat, axis=1) >= 3))
+                for r_i in cand_rel:
+                    ramp_cand_frames[t0 + int(r_i)] = (fin_c[r_i].copy(), sat_fin_c[r_i].copy())
+
+            if np.any(gc_clean):
+                fin_g = fin_c[gc_clean]
+                sat_g = sat_fin_c[gc_clean]
+                sm_sat_g = collat_sm_sat_2d[t0:t1][gc_clean]
+                fin_count_2d += np.sum(fin_g, axis=0)
+                sat_count_2d += np.sum(sat_g, axis=0)
+                sub_g = e_c[gc_clean] - collat_smear_stamp[t0:t1][gc_clean, None, :]
+                sig_g = sig_c[gc_clean]
+                val_g = (
+                    np.isfinite(sub_g)
+                    & np.isfinite(sig_g)
+                    & (~sat_g)
+                    & (~sm_sat_g[:, None, :])
+                )
+                sig_safe = np.maximum(np.where(val_g, sig_g, 1.0), 1e-6)
+                wg = np.where(val_g, 1.0 / (sig_safe * sig_safe), 0.0)
+                w_sum += np.sum(wg, axis=0)
+                w_num += np.sum(np.where(val_g, wg * sub_g, 0.0), axis=0)
+                n_pix_2d += np.sum(val_g, axis=0)
+                z_g = np.where(val_g, sub_g / sig_safe, np.inf)
+                min_z_2d = np.minimum(min_z_2d, np.min(z_g, axis=0))
+
+        wide_glare_cad = _refine_wide_glare_cadences(
+            col_act_all, col_sat_all, collat_glare_cad, good_cad
+        )
+        for t_abs, (fin_frame, sat_frame) in ramp_cand_frames.items():
+            if wide_glare_cad[t_abs]:
+                fin_count_2d -= fin_frame.astype(np.int64)
+                sat_count_2d -= sat_frame.astype(np.int64)
+        clean_good = good_cad & (~wide_glare_cad)
 
     any_finite_2d = (fin_count_2d > 0) if np.any(fin_count_2d > 0) else any_fin_all_2d
-    raw_sat_2d = _persistent_sat_mask(sat_count_2d, fin_count_2d)
+    raw_sat_2d = _recurrent_connected_raw_sat_2d(sat_count_2d, fin_count_2d)
     sat_bleed_2d = _build_sat_bleed_mask_from_raw_sat(raw_sat_2d, ctx.col_outputs)
+    collat_sm_sat_cols = _recurrent_sm_sat_cols(
+        collat_sm_sat_2d, collat_smear_stamp, clean_good
+    )
     clean_rows_2d = _build_clean_rows_2d(
         raw_sat_2d, sat_bleed_2d, ctx.source_mask_2d, finite_mask_2d=any_finite_2d
     )
     col_has_bloom = _eval_bloom_from_stats(w_num, w_sum, n_pix_2d, min_z_2d, clean_rows_2d)
-    return raw_sat_2d, sat_bleed_2d, col_has_bloom, any_finite_2d, single_chunk_cache
+    return (
+        raw_sat_2d,
+        sat_bleed_2d,
+        collat_sm_sat_cols,
+        col_has_bloom,
+        wide_glare_cad,
+        any_finite_2d,
+        single_chunk_cache,
+    )
 
 
 def _run_cold_alternate_pass(
@@ -2737,7 +2933,9 @@ def _run_cold_alternate_pass(
     good_cad: np.ndarray,
     collat_smear_stamp: np.ndarray,
     collat_smear_err_stamp: np.ndarray,
+    collat_sm_sat_2d: np.ndarray,
     collat_sm_sat_cols: np.ndarray,
+    wide_glare_cad: np.ndarray,
     off_target_smears: list[np.ndarray],
     off_target_errs: list[np.ndarray],
     max_e_per_frame_list: list[float],
@@ -2764,18 +2962,15 @@ def _run_cold_alternate_pass(
         saturation_limit=float(np.mean(max_e_per_frame_list)) if max_e_per_frame_list else None,
     )
     c_bleed_mask = np.any(raw_sat_2d, axis=0) | collat_sm_sat_cols | col_has_bloom
-    has_any_fin = bool(np.any(any_finite_2d))
 
     if single_chunk_cache is not None:
         e_all, sig_all, sat_all = single_chunk_cache
-        trans_all = _build_transient_glare_mask_chunk(e_all, sat_all, raw_sat_2d)
-        full_glare_all = (
-            np.all(trans_all | (~any_finite_2d[None, :, :]), axis=(1, 2))
-            if has_any_fin
-            else np.zeros(ctx.n_tpf, dtype=bool)
+        trans_all = _build_transient_sci_mask_chunk(
+            sat_all & np.isfinite(e_all), raw_sat_2d, ctx.col_outputs, wide_glare_cad
         )
+        e_masked = np.where(trans_all, np.nan, e_all) if np.any(trans_all) else e_all
         m_hat_stamp, m_err_stamp, unresolved_cols, _ = _estimate_alternate_smear_stamp(
-            sci_pre_smear=e_all,
+            sci_pre_smear=e_masked,
             sci_sigma_pre=sig_all,
             flat_2d=ctx.flat_cutout,
             collat_smear_stamp=collat_smear_stamp,
@@ -2788,10 +2983,14 @@ def _run_cold_alternate_pass(
             strap_col_mask=ctx.strap_col_mask,
             source_mask_2d=ctx.source_mask_2d,
             config=alt_cfg,
-            good_cad_mask=good_cad & (~full_glare_all),
+            good_cad_mask=good_cad & (~wide_glare_cad),
             precomputed_bleed_mask=c_bleed_mask,
             finite_mask_2d=any_finite_2d,
+            collat_sm_sat_2d=collat_sm_sat_2d,
         )
+        if np.any(wide_glare_cad):
+            m_hat_stamp[wide_glare_cad, :] = np.nan
+            m_err_stamp[wide_glare_cad, :] = np.nan
         cal_smear_err = m_err_stamp / smear_rate_denom
         if not np.all(combined_matched):
             cal_smear_err[~combined_matched] = np.nan
@@ -2799,7 +2998,7 @@ def _run_cold_alternate_pass(
             ctx.hdul[1],
             t0=0,
             t1=ctx.n_tpf,
-            e_chunk=e_all,
+            e_chunk=e_masked,
             sig_chunk=sig_all,
             m_hat_c=m_hat_stamp,
             cal_smear_err_c=cal_smear_err,
@@ -2816,14 +3015,13 @@ def _run_cold_alternate_pass(
     for t0 in range(0, ctx.n_tpf, chunk_rows):
         t1 = min(t0 + chunk_rows, ctx.n_tpf)
         e_c, sig_c, sat_c = _calibrate_presmear_chunk(ctx, out_params, combined_matched, t0, t1)
-        trans_c = _build_transient_glare_mask_chunk(e_c, sat_c, raw_sat_2d)
-        full_glare_c = (
-            np.all(trans_c | (~any_finite_2d[None, :, :]), axis=(1, 2))
-            if has_any_fin
-            else np.zeros(t1 - t0, dtype=bool)
+        glare_c = wide_glare_cad[t0:t1]
+        trans_c = _build_transient_sci_mask_chunk(
+            sat_c & np.isfinite(e_c), raw_sat_2d, ctx.col_outputs, glare_c
         )
+        e_masked_c = np.where(trans_c, np.nan, e_c) if np.any(trans_c) else e_c
         mh_c, me_c, unres_c, _ = _estimate_alternate_smear_stamp(
-            sci_pre_smear=e_c,
+            sci_pre_smear=e_masked_c,
             sci_sigma_pre=sig_c,
             flat_2d=ctx.flat_cutout,
             collat_smear_stamp=collat_smear_stamp[t0:t1],
@@ -2836,12 +3034,16 @@ def _run_cold_alternate_pass(
             strap_col_mask=ctx.strap_col_mask,
             source_mask_2d=ctx.source_mask_2d,
             config=alt_cfg,
-            good_cad_mask=good_cad[t0:t1] & (~full_glare_c),
+            good_cad_mask=good_cad[t0:t1] & (~glare_c),
             precomputed_bleed_mask=c_bleed_mask,
             finite_mask_2d=any_finite_2d,
+            collat_sm_sat_2d=collat_sm_sat_2d[t0:t1],
         )
+        if np.any(glare_c):
+            mh_c[glare_c, :] = np.nan
+            me_c[glare_c, :] = np.nan
         m_hat_stamp[t0:t1], m_err_stamp[t0:t1] = mh_c, me_c
-        if np.any(np.isfinite(e_c) & (~trans_c)):
+        if np.any(np.isfinite(e_masked_c)):
             unresolved_cols |= unres_c
         cse_c = me_c / smear_rate_denom
         if not np.all(combined_matched[t0:t1]):
@@ -2851,7 +3053,7 @@ def _run_cold_alternate_pass(
             ctx.hdul[1],
             t0=t0,
             t1=t1,
-            e_chunk=e_c,
+            e_chunk=e_masked_c,
             sig_chunk=sig_c,
             m_hat_c=mh_c,
             cal_smear_err_c=cse_c,
@@ -2874,7 +3076,10 @@ def _apply_fixed_smear_chunks(
     *,
     good_cad: np.ndarray | None = None,
     raw_sat_2d_known: np.ndarray | None = None,
+    wide_glare_known: np.ndarray | None = None,
+    collat_glare_cad: np.ndarray | None = None,
     collat_sm_sat_2d: np.ndarray | None = None,
+    collat_smear_stamp: np.ndarray | None = None,
     collat_sm_sat_cols: np.ndarray | None = None,
     single_chunk_cache: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
@@ -2882,7 +3087,16 @@ def _apply_fixed_smear_chunks(
     if not np.all(combined_matched):
         cal_smear_err[~combined_matched] = np.nan
 
-    if raw_sat_2d_known is not None:
+    if raw_sat_2d_known is not None and wide_glare_known is not None:
+        if np.any(wide_glare_known):
+            cal_smear_err[wide_glare_known, :] = np.nan
+        if collat_sm_sat_2d is not None and collat_sm_sat_cols is not None:
+            trans_sm_all = collat_sm_sat_2d & (~collat_sm_sat_cols)[None, :]
+            if np.any(trans_sm_all):
+                cal_smear_err[trans_sm_all] = np.nan
+        else:
+            trans_sm_all = None
+
         for t0 in range(0, ctx.n_tpf, chunk_rows):
             t1 = min(t0 + chunk_rows, ctx.n_tpf)
             if single_chunk_cache is not None:
@@ -2891,15 +3105,14 @@ def _apply_fixed_smear_chunks(
                 e_c, sig_c, sat_c = _calibrate_presmear_chunk(
                     ctx, out_params, combined_matched, t0, t1
                 )
-            trans_c = _build_transient_glare_mask_chunk(
-                e_c,
-                sat_c,
+            trans_c = _build_transient_sci_mask_chunk(
+                sat_c & np.isfinite(e_c),
                 raw_sat_2d_known,
-                collat_sm_sat_c=(
-                    collat_sm_sat_2d[t0:t1] if collat_sm_sat_2d is not None else None
-                ),
-                collat_sm_sat_cols=collat_sm_sat_cols,
+                ctx.col_outputs,
+                wide_glare_known[t0:t1],
             )
+            if trans_sm_all is not None and np.any(trans_sm_all[t0:t1]):
+                trans_c = trans_c | trans_sm_all[t0:t1, None, :]
             _write_calibrated_chunk(
                 ctx.hdul[1],
                 t0=t0,
@@ -2914,6 +3127,11 @@ def _apply_fixed_smear_chunks(
             )
         return cal_smear_err, raw_sat_2d_known
 
+    eff_good = good_cad if good_cad is not None else combined_matched
+    eff_cglare = (
+        collat_glare_cad if collat_glare_cad is not None else np.zeros(ctx.n_tpf, dtype=bool)
+    )
+
     if ctx.n_tpf <= chunk_rows:
         if single_chunk_cache is not None:
             e_c, sig_c, sat_c = single_chunk_cache
@@ -2921,21 +3139,34 @@ def _apply_fixed_smear_chunks(
             e_c, sig_c, sat_c = _calibrate_presmear_chunk(
                 ctx, out_params, combined_matched, 0, ctx.n_tpf
             )
-        if good_cad is not None and np.any(good_cad):
-            fin_g = np.isfinite(e_c[good_cad])
-            raw_sat_2d = _persistent_sat_mask(
-                np.sum(sat_c[good_cad] & fin_g, axis=0),
-                np.sum(fin_g, axis=0),
+        fin_c = np.isfinite(e_c)
+        sat_fin_c = sat_c & fin_c
+        c_act_single, c_sheet_single = _col_act_and_sheet_sat(fin_c, sat_fin_c)
+        wide_glare_cad = _refine_wide_glare_cadences(
+            c_act_single, c_sheet_single, eff_cglare, eff_good
+        )
+        clean_good = eff_good & (~wide_glare_cad)
+        if good_cad is not None and np.any(clean_good):
+            raw_sat_2d = _recurrent_connected_raw_sat_2d(
+                np.sum(sat_fin_c[clean_good], axis=0),
+                np.sum(fin_c[clean_good], axis=0),
             )
         else:
             raw_sat_2d = np.zeros((ctx.ny, ctx.nx), dtype=bool)
-        trans_c = _build_transient_glare_mask_chunk(
-            e_c,
-            sat_c,
-            raw_sat_2d,
-            collat_sm_sat_c=collat_sm_sat_2d,
-            collat_sm_sat_cols=collat_sm_sat_cols,
+
+        if np.any(wide_glare_cad):
+            cal_smear_err[wide_glare_cad, :] = np.nan
+
+        trans_c = _build_transient_sci_mask_chunk(
+            sat_fin_c, raw_sat_2d, ctx.col_outputs, wide_glare_cad
         )
+        if collat_sm_sat_2d is not None and collat_smear_stamp is not None:
+            sm_cols = _recurrent_sm_sat_cols(collat_sm_sat_2d, collat_smear_stamp, clean_good)
+            trans_sm = collat_sm_sat_2d & (~sm_cols)[None, :]
+            if np.any(trans_sm):
+                cal_smear_err[trans_sm] = np.nan
+                trans_c = trans_c | trans_sm[:, None, :]
+
         _write_calibrated_chunk(
             ctx.hdul[1],
             t0=0,
@@ -2953,18 +3184,32 @@ def _apply_fixed_smear_chunks(
     sat_count_2d = np.zeros((ctx.ny, ctx.nx), dtype=np.int64)
     fin_count_2d = np.zeros((ctx.ny, ctx.nx), dtype=np.int64)
     any_sat_2d = np.zeros((ctx.ny, ctx.nx), dtype=bool)
+    col_act_all = np.zeros((ctx.n_tpf, ctx.nx), dtype=bool)
+    col_sat_all = np.zeros((ctx.n_tpf, ctx.nx), dtype=bool)
+    ramp_cand_frames: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     packed_sat: list[tuple[int, int, np.ndarray]] = []
+
     for t0 in range(0, ctx.n_tpf, chunk_rows):
         t1 = min(t0 + chunk_rows, ctx.n_tpf)
         e_c, sig_c, sat_c = _calibrate_presmear_chunk(ctx, out_params, combined_matched, t0, t1)
         fin_c = np.isfinite(e_c)
         sat_fin_c = sat_c & fin_c
         any_sat_2d |= np.any(sat_fin_c, axis=0)
+        c_act, c_sat = _col_act_and_sheet_sat(fin_c, sat_fin_c)
+        col_act_all[t0:t1] = c_act
+        col_sat_all[t0:t1] = c_sat
         packed_sat.append((t0, t1, np.packbits(sat_fin_c.reshape(t1 - t0, -1), axis=1)))
-        if good_cad is not None and np.any(good_cad[t0:t1]):
-            gc = good_cad[t0:t1]
-            fin_count_2d += np.sum(fin_c[gc], axis=0)
-            sat_count_2d += np.sum(sat_fin_c[gc], axis=0)
+
+        glare_p1 = eff_cglare[t0:t1] | _detect_science_wide_glare_pass1(c_act, c_sat)
+        gc_clean = eff_good[t0:t1] & (~glare_p1)
+        if ctx.nx >= 6 and np.any(gc_clean):
+            cand_rel = np.flatnonzero(gc_clean & (np.sum(c_sat, axis=1) >= 3))
+            for r_i in cand_rel:
+                ramp_cand_frames[t0 + int(r_i)] = (fin_c[r_i].copy(), sat_fin_c[r_i].copy())
+        if good_cad is not None and np.any(gc_clean):
+            fin_count_2d += np.sum(fin_c[gc_clean], axis=0)
+            sat_count_2d += np.sum(sat_fin_c[gc_clean], axis=0)
+
         _write_calibrated_chunk(
             ctx.hdul[1],
             t0=t0,
@@ -2977,37 +3222,47 @@ def _apply_fixed_smear_chunks(
             matched_c=combined_matched[t0:t1],
         )
 
-    raw_sat_2d = (
-        _persistent_sat_mask(sat_count_2d, fin_count_2d)
-        if good_cad is not None
-        else np.zeros((ctx.ny, ctx.nx), dtype=bool)
+    wide_glare_cad = _refine_wide_glare_cadences(
+        col_act_all, col_sat_all, eff_cglare, eff_good
     )
-    has_trans_sci = bool(np.any(any_sat_2d & (~raw_sat_2d)))
-    has_trans_sm = bool(
-        collat_sm_sat_2d is not None
-        and collat_sm_sat_cols is not None
-        and np.any(collat_sm_sat_2d & (~collat_sm_sat_cols[None, :]))
-    )
+    if good_cad is not None:
+        for t_abs, (fin_frame, sat_frame) in ramp_cand_frames.items():
+            if wide_glare_cad[t_abs]:
+                fin_count_2d -= fin_frame.astype(np.int64)
+                sat_count_2d -= sat_frame.astype(np.int64)
+        raw_sat_2d = _recurrent_connected_raw_sat_2d(sat_count_2d, fin_count_2d)
+    else:
+        raw_sat_2d = np.zeros((ctx.ny, ctx.nx), dtype=bool)
+
+    clean_good = eff_good & (~wide_glare_cad)
+    if np.any(wide_glare_cad):
+        cal_smear_err[wide_glare_cad, :] = np.nan
+
+    if collat_sm_sat_2d is not None and collat_smear_stamp is not None:
+        sm_cols = _recurrent_sm_sat_cols(collat_sm_sat_2d, collat_smear_stamp, clean_good)
+        trans_sm_all_mc: np.ndarray | None = collat_sm_sat_2d & (~sm_cols)[None, :]
+        if np.any(trans_sm_all_mc):
+            cal_smear_err[trans_sm_all_mc] = np.nan
+    else:
+        trans_sm_all_mc = None
+
+    has_trans_sci = bool(np.any(any_sat_2d & (~raw_sat_2d)) or np.any(wide_glare_cad))
+    has_trans_sm = bool(trans_sm_all_mc is not None and np.any(trans_sm_all_mc))
     if has_trans_sci or has_trans_sm:
         has_ferr = "FLUX_ERR" in (ctx.hdul[1].data.names or ())
         n_pix = ctx.ny * ctx.nx
         for t0, t1, pk in packed_sat:
             m = t1 - t0
-            sat_c = np.unpackbits(pk, axis=1, count=n_pix).astype(bool).reshape(
+            sat_fin_c = np.unpackbits(pk, axis=1, count=n_pix).astype(bool).reshape(
                 m, ctx.ny, ctx.nx
             )
-            flux_c = np.asarray(ctx.hdul[1].data["FLUX"][t0:t1], dtype=np.float32)
-            trans_c = _build_transient_glare_mask_chunk(
-                flux_c,
-                sat_c,
-                raw_sat_2d,
-                collat_sm_sat_c=(
-                    collat_sm_sat_2d[t0:t1] if collat_sm_sat_2d is not None else None
-                ),
-                collat_sm_sat_cols=collat_sm_sat_cols,
+            trans_c = _build_transient_sci_mask_chunk(
+                sat_fin_c, raw_sat_2d, ctx.col_outputs, wide_glare_cad[t0:t1]
             )
+            if trans_sm_all_mc is not None and np.any(trans_sm_all_mc[t0:t1]):
+                trans_c = trans_c | trans_sm_all_mc[t0:t1, None, :]
             if np.any(trans_c):
-                flux_upd = flux_c.copy()
+                flux_upd = np.asarray(ctx.hdul[1].data["FLUX"][t0:t1], dtype=np.float32).copy()
                 flux_upd[trans_c] = np.float32(np.nan)
                 ctx.hdul[1].data["FLUX"][t0:t1] = flux_upd
                 if has_ferr:
@@ -3109,11 +3364,6 @@ def _recalibrate_hdulist_inplace(
     good_cad = combined_matched & ctx.quality_mask
     if not np.any(good_cad):
         good_cad = combined_matched
-    collat_fin_g = np.isfinite(collat.collat_smear_stamp[good_cad])
-    collat_sm_sat_cols = _persistent_sat_mask(
-        np.sum(collat.collat_sm_sat_2d[good_cad] & collat_fin_g, axis=0),
-        np.sum(collat_fin_g, axis=0),
-    )
 
     safe_flat = np.where(
         np.isfinite(ctx.flat_cutout) & (ctx.flat_cutout > 0.0), ctx.flat_cutout, np.nan
@@ -3132,6 +3382,12 @@ def _recalibrate_hdulist_inplace(
     if (eff_smear == "standard" and not defer_auto_smear) or all_outputs_have_alt_cache:
         m_hat_stamp = alt_sm_stamp if all_outputs_have_alt_cache else collat.collat_smear_stamp
         m_err_stamp = alt_err_stamp if all_outputs_have_alt_cache else collat.collat_smear_err_stamp
+        warm_cglare = (
+            collat.collat_glare_cad
+            | (combined_matched & np.all(~np.isfinite(alt_sm_stamp), axis=1))
+            if (all_outputs_have_alt_cache and alt_sm_stamp.size > 0)
+            else collat.collat_glare_cad
+        )
         cal_smear_err, raw_sat_2d = _apply_fixed_smear_chunks(
             ctx,
             collat.out_params,
@@ -3142,8 +3398,9 @@ def _recalibrate_hdulist_inplace(
             smear_rate_denom,
             chunk_rows,
             good_cad=good_cad,
+            collat_glare_cad=warm_cglare,
             collat_sm_sat_2d=None if all_outputs_have_alt_cache else collat.collat_sm_sat_2d,
-            collat_sm_sat_cols=None if all_outputs_have_alt_cache else collat_sm_sat_cols,
+            collat_smear_stamp=None if all_outputs_have_alt_cache else collat.collat_smear_stamp,
         )
         assert raw_sat_2d is not None
         pq_out[_build_sat_bleed_mask_from_raw_sat(raw_sat_2d, ctx.col_outputs)] |= np.uint16(
@@ -3162,7 +3419,15 @@ def _recalibrate_hdulist_inplace(
         )
         return
 
-    raw_sat_2d, sat_bleed_2d, col_has_bloom, any_finite_2d, single_chunk_cache = _scan_pass1_bloom(
+    (
+        raw_sat_2d,
+        sat_bleed_2d,
+        collat_sm_sat_cols,
+        col_has_bloom,
+        wide_glare_cad,
+        any_finite_2d,
+        single_chunk_cache,
+    ) = _scan_pass1_bloom(
         ctx,
         collat.out_params,
         combined_matched,
@@ -3208,6 +3473,7 @@ def _recalibrate_hdulist_inplace(
             smear_rate_denom,
             chunk_rows,
             raw_sat_2d_known=raw_sat_2d,
+            wide_glare_known=wide_glare_cad,
             collat_sm_sat_2d=None if all_outputs_have_alt_cache else collat.collat_sm_sat_2d,
             collat_sm_sat_cols=None if all_outputs_have_alt_cache else collat_sm_sat_cols,
             single_chunk_cache=single_chunk_cache,
@@ -3220,7 +3486,9 @@ def _recalibrate_hdulist_inplace(
             good_cad=good_cad,
             collat_smear_stamp=collat.collat_smear_stamp,
             collat_smear_err_stamp=collat.collat_smear_err_stamp,
+            collat_sm_sat_2d=collat.collat_sm_sat_2d,
             collat_sm_sat_cols=collat_sm_sat_cols,
+            wide_glare_cad=wide_glare_cad,
             off_target_smears=collat.off_target_smears,
             off_target_errs=collat.off_target_errs,
             max_e_per_frame_list=collat.max_e_per_frame_list,
@@ -3290,7 +3558,18 @@ def recalibrate_tpf(
     chunk_rows: int | None = None,
     verbose: bool | None = None,
 ) -> lk.TargetPixelFile:
-    """Recalibrate a TESS Target Pixel File from ``RAW_CNTS`` under ``HALOCVER = 1``."""
+    """Recalibrate a TESS Target Pixel File from ``RAW_CNTS`` under ``HALOCVER = 1``.
+
+    Recurrent and core-connected stellar full-well bleed pixels on non-glare quality-passing
+    cadences remain finite (clamped to ``linearity.xml`` ``max_domain``) and are flagged in the
+    2D ``PIXEL_QUALITY`` extension under ``PixelQuality.SAT_BLEED`` (including ``±1``-row vertical
+    spill and the 1-pixel same-output downstream serial LDE undershoot neighbour). Isolated
+    single-cadence non-persistent saturation events are dilated per cadence with the same
+    ``±1``-row and downstream LDE kernel and masked to ``NaN`` in ``FLUX`` and ``FLUX_ERR``;
+    wide-field Earth/Moon scattered-light glare cadences mask ``FLUX``, ``FLUX_ERR``, and
+    ``SMEAR_ERR`` to ``NaN`` across the entire frame. Sparse SPOC ``RAW_CNTS == -1`` pixels
+    remain ``NaN`` without poisoning ``smear="alternate"`` flank bridging.
+    """
     cfg = config if config is not None else CalibrationConfig()
     hdul, src_path, quality_bitmask = _clone_input_tpf(tpf)
     _recalibrate_hdulist_inplace(
@@ -3319,7 +3598,15 @@ def desmear_calibrated_cutout(
     saturation_flux_threshold: float = 1.0e5,
     verbose: bool = False,
 ) -> lk.TargetPixelFile:
-    """Repair collateral-bleed smear corruption on calibrated FFI cutouts (e.g. ``TessCut``)."""
+    """Repair collateral-bleed smear corruption on calibrated FFI cutouts (e.g. ``TessCut``).
+
+    Recurrent and core-connected pixels exceeding ``saturation_flux_threshold`` on non-glare
+    quality-passing cadences are flagged in ``PIXEL_QUALITY`` under ``PixelQuality.SAT_BLEED``
+    (with ``±1``-row vertical and downstream LDE neighbour dilation). Single-cadence localized
+    saturation is dilated per cadence and masked to ``NaN`` in ``FLUX`` and ``FLUX_ERR``, while
+    wide-field glare cadences mask ``FLUX``, ``FLUX_ERR``, and ``SMEAR_ERR`` to ``NaN`` across
+    the entire frame.
+    """
     hdul, src_path, quality_bitmask = _clone_input_tpf(tpf)
     hdr0, hdu1, hdr2 = hdul[0].header, hdul[1], hdul[2].header
     hdr1 = hdu1.header
@@ -3391,28 +3678,46 @@ def desmear_calibrated_cutout(
     source_mask_2d = (existing_pq & int(PixelQuality.SOURCE_MASK)) != 0
 
     good_cad = quality_mask if np.any(quality_mask) else np.ones(n_tpf, dtype=bool)
-    fin_good = np.isfinite(u_in[good_cad])
-    any_fin_cut = np.any(fin_good, axis=0)
+    fin_all_cut = np.isfinite(u_in)
+    sci_sat_3d = fin_all_cut & (u_in > float(saturation_flux_threshold))
+    cut_act, cut_sheet = _col_act_and_sheet_sat(fin_all_cut, sci_sat_3d)
+    wide_glare_cut = _refine_wide_glare_cadences(
+        cut_act,
+        cut_sheet,
+        np.zeros(n_tpf, dtype=bool),
+        good_cad,
+    )
+    clean_good_cut = good_cad & (~wide_glare_cut)
+    any_fin_cut = (
+        np.any(fin_all_cut[clean_good_cut], axis=0)
+        if np.any(clean_good_cut)
+        else np.any(fin_all_cut, axis=0)
+    )
     if not np.any(any_fin_cut):
-        any_fin_cut = np.any(np.isfinite(u_in), axis=0)
-    sci_sat_3d = np.isfinite(u_in) & (u_in > float(saturation_flux_threshold))
-    raw_sat_2d = _persistent_sat_mask(
-        np.sum(sci_sat_3d[good_cad] & fin_good, axis=0),
-        np.sum(fin_good, axis=0),
-    ) | ((existing_pq & int(PixelQuality.SAT_BLEED)) != 0)
+        any_fin_cut = np.any(fin_all_cut, axis=0)
+    if np.any(clean_good_cut):
+        raw_sat_2d = _recurrent_connected_raw_sat_2d(
+            np.sum(sci_sat_3d[clean_good_cut], axis=0),
+            np.sum(fin_all_cut[clean_good_cut], axis=0),
+        ) | ((existing_pq & int(PixelQuality.SAT_BLEED)) != 0)
+    else:
+        raw_sat_2d = (existing_pq & int(PixelQuality.SAT_BLEED)) != 0
     sat_bleed_2d = _build_sat_bleed_mask_from_raw_sat(raw_sat_2d, col_outputs) | raw_sat_2d
-    trans_cut = _build_transient_glare_mask_chunk(u_in, sci_sat_3d, raw_sat_2d)
-    full_glare_cut = (
-        np.all(trans_cut | (~any_fin_cut[None, :, :]), axis=(1, 2))
-        if np.any(any_fin_cut)
-        else np.zeros(n_tpf, dtype=bool)
+    trans_cut = _build_transient_sci_mask_chunk(
+        sci_sat_3d, raw_sat_2d, col_outputs, wide_glare_cut
+    )
+    u_masked = np.where(trans_cut, np.nan, u_in) if np.any(trans_cut) else u_in
+    bloom_cube = (
+        (np.where(trans_cut, np.nan, flux_in) if np.any(trans_cut) else flux_in)
+        if should_restore_bkg
+        else None
     )
 
     if verbose:
         print(f"Desmearing calibrated cutout of shape {(n_tpf, ny, nx)}")
 
     delta_m, delta_m_err, unresolved_cols, zero_floor_clamped = _estimate_alternate_smear_stamp(
-        sci_pre_smear=u_in,
+        sci_pre_smear=u_masked,
         sci_sigma_pre=sigma_in,
         flat_2d=np.ones((ny, nx), dtype=np.float64),
         collat_smear_stamp=None,
@@ -3429,8 +3734,8 @@ def desmear_calibrated_cutout(
             row_smear_weight=_frame_transfer_row_weight(hdr0, hdr1),
             saturation_limit=float(saturation_flux_threshold),
         ),
-        bloom_detect_cube=flux_in if should_restore_bkg else None,
-        good_cad_mask=good_cad & (~full_glare_cut),
+        bloom_detect_cube=bloom_cube,
+        good_cad_mask=clean_good_cut,
         finite_mask_2d=any_fin_cut,
     )
 
@@ -3451,11 +3756,13 @@ def desmear_calibrated_cutout(
     pq_out[:, unresolved_cols] |= np.uint16(PixelQuality.SMEAR_UNRESOLVED)
     pq_out[source_mask_2d] |= np.uint16(PixelQuality.SOURCE_MASK)
 
-    flux_out = u_in - delta_m[:, np.newaxis, :]
+    flux_out = u_masked - delta_m[:, np.newaxis, :]
     flux_err_out = np.hypot(sigma_in, delta_m_err[:, np.newaxis, :])
     if np.any(trans_cut):
         flux_out = np.where(trans_cut, np.nan, flux_out)
         flux_err_out = np.where(trans_cut, np.nan, flux_err_out)
+    if np.any(wide_glare_cut):
+        delta_m_err[wide_glare_cut, :] = np.nan
     finite_cad = np.any(np.isfinite(u_in), axis=(1, 2))
     if not np.all(finite_cad):
         flux_out[~finite_cad], flux_err_out[~finite_cad], delta_m_err[~finite_cad] = (
