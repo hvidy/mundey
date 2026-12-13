@@ -233,15 +233,19 @@ def _build_clean_rows_2d(
     *,
     bleed_dilation_rows: int = 4,
     min_clean_rows: int = 5,
+    finite_mask_2d: np.ndarray | None = None,
 ) -> np.ndarray:
     """Exclude dilated bleed, ``sat_bleed_2d``, and ``±1``-col lateral bleed neighbours.
 
     Falls back per column to single-column dilated bleed exclusion only if stricter
     lateral/downstream bleed masking leaves fewer than ``min_clean_rows`` clean rows.
+    When ``finite_mask_2d`` is supplied, unallocated / all-``NaN`` pixels are excluded.
     """
     _, nx = raw_sat_2d.shape
     dilated = _dilate_vertical_bool(raw_sat_2d, radius=bleed_dilation_rows)
     base_clean = (~dilated) & (~source_mask_2d)
+    if finite_mask_2d is not None:
+        base_clean &= np.asarray(finite_mask_2d, dtype=bool)
 
     lat_bleed = np.zeros_like(raw_sat_2d, dtype=bool)
     if nx > 1:
@@ -272,6 +276,8 @@ def _eval_bloom_from_stats(
     coh_var = max(float(coherent_spatial_err), 0.0) ** 2
 
     for c in range(nx):
+        if np.all(n_pix_2d[:, c] == 0):
+            continue
         r_mask = clean_rows_2d[:, c]
         if not np.any(r_mask):
             col_has_bloom[c] = True
@@ -496,19 +502,23 @@ def _flank_gradient_4col(
     """Vectorized 4-column horizontal OLS gradient on one-sidedly clamped anchor rows."""
     ok4 = ok_side[rows]
     sel4 = ok4 & (np.cumsum(ok4, axis=1) <= 4)
-    cnt4 = np.sum(sel4, axis=1)
-    xm = np.sum(np.where(sel4, xs_side[None, :], 0.0), axis=1) / np.maximum(cnt4, 1)
-    dx = np.where(sel4, xs_side[None, :] - xm[:, None], 0.0)
-    den = np.sum(dx * dx, axis=1)
+    u_sub = u_side[:, rows, :]
+    fin4 = sel4[None, :, :] & np.isfinite(u_sub)
+    cnt4 = np.sum(fin4, axis=2)
+    xm = np.sum(np.where(fin4, xs_side[None, None, :], 0.0), axis=2) / np.maximum(cnt4, 1)
+    dx = np.where(fin4, xs_side[None, None, :] - xm[:, :, None], 0.0)
+    den = np.sum(dx * dx, axis=2)
     slp = np.sum(
-        np.where(sel4[None, :, :], u_side[:, rows, :], 0.0) * dx[None, :, :],
+        np.where(fin4, u_sub, 0.0) * dx,
         axis=2,
-    ) / np.where(den[None, :] > 0.0, den[None, :], 1.0)
+    ) / np.where(den > 0.0, den, 1.0)
     has2 = (cnt4 >= 2) & (den > 0.0)
+    j_sub = j_col[:, rows]
+    fallback = np.where(np.isfinite(j_sub), 0.05 * np.abs(j_sub), 0.0)
     return np.where(
-        has2[None, :],
+        has2,
         np.abs(slp) * flat_col[rows][None, :],
-        0.05 * np.abs(j_col[:, rows]),
+        fallback,
     )
 
 
@@ -519,27 +529,48 @@ def _select_flank_side(
     indep_var_side: np.ndarray,
     shared_side: np.ndarray,
     flank_width: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Select up to ``flank_width`` nearest valid anchors on one side of a bleed column."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Select up to ``flank_width`` nearest finite anchors on one side of a bleed column."""
     n_t, ny, n_side = u_side.shape
     if n_side == 0:
         return (
             np.zeros(ny, dtype=bool),
-            np.zeros(ny, dtype=np.float64),
+            np.zeros((n_t, ny), dtype=bool),
+            np.full((n_t, ny), np.nan, dtype=np.float64),
+            np.full((n_t, ny), np.nan, dtype=np.float64),
+            np.full((n_t, ny), np.nan, dtype=np.float64),
             np.zeros((n_t, ny), dtype=np.float64),
-            np.zeros((n_t, ny), dtype=np.float64),
-            np.zeros(ny, dtype=np.float64),
         )
     sel = ok_side & (np.cumsum(ok_side, axis=1) <= flank_width)
-    n_s = np.sum(sel, axis=1)
-    n_safe = np.maximum(n_s, 1)
-    c_pos = np.sum(np.where(sel, xs_side[None, :], 0.0), axis=1) / n_safe
-    u_mean = np.sum(np.where(sel[None, :, :], u_side, 0.0), axis=2) / n_safe[None, :]
-    v_indep = np.sum(
-        np.where(sel[None, :, :], indep_var_side[:, None, :], 0.0), axis=2
-    ) / (n_safe[None, :] ** 2)
-    s_frac = np.sum(np.where(sel, shared_side[None, :], 0.0), axis=1) / n_safe
-    return n_s > 0, c_pos, u_mean, v_indep, s_frac
+    row_has_side = np.any(sel, axis=1)
+
+    fin_sel = sel[None, :, :] & np.isfinite(u_side)
+    n_f = np.sum(fin_sel, axis=2)
+    cad_has_side = n_f > 0
+    n_f_safe = np.maximum(n_f, 1)
+
+    c_pos = np.where(
+        cad_has_side,
+        np.sum(np.where(fin_sel, xs_side[None, None, :], 0.0), axis=2) / n_f_safe,
+        np.nan,
+    )
+    u_mean = np.where(
+        cad_has_side,
+        np.sum(np.where(fin_sel, u_side, 0.0), axis=2) / n_f_safe,
+        np.nan,
+    )
+    iv_safe = np.where(np.isfinite(indep_var_side), indep_var_side, 0.0)
+    v_indep = np.where(
+        cad_has_side,
+        np.sum(np.where(fin_sel, iv_safe[:, None, :], 0.0), axis=2) / (n_f_safe**2),
+        np.nan,
+    )
+    s_frac = np.where(
+        cad_has_side,
+        np.sum(np.where(fin_sel, shared_side[None, None, :], 0.0), axis=2) / n_f_safe,
+        0.0,
+    )
+    return row_has_side, cad_has_side, c_pos, u_mean, v_indep, s_frac
 
 
 def _anchor_all_bloomed_columns(
@@ -591,31 +622,39 @@ def _anchor_all_bloomed_columns(
 
         n_below = max(int(config.row0_1based) - 1, 0)
         n_above = max(2048 - (int(config.row0_1based) - 1 + ny), 0)
-        n_edge_r = min(3, ny)
         var_off = (
             off_target_smear_err * off_target_smear_err
             if off_target_smear_err is not None
             else np.zeros(n_t, dtype=np.float64)
         )
+        var_off = np.where(np.isfinite(var_off), var_off, 0.0)
         shared_off_var[:] = var_off
 
         for idx_e, c in enumerate(edge_cols):
             u0_c = u0_edge[:, :, idx_e]
+            fin_rows = np.flatnonzero(np.any(np.isfinite(u0_c), axis=0))
+            if fin_rows.size == 0:
+                continue
+            r_lo, r_hi = int(fin_rows[0]), int(fin_rows[-1]) + 1
+            n_below_c = n_below + r_lo
+            n_above_c = n_above + (ny - r_hi)
+            n_edge_c = min(3, r_hi - r_lo)
+
             star_ex = np.where(np.isfinite(u0_c), np.maximum(u0_c - sky_floor[:, None], 0.0), 0.0)
             delta_m_in = float(config.row_smear_weight) * np.sum(star_ex, axis=1)
             sig_u_c = np.where(
-                np.isfinite(sci_sigma_pre[:, :, c]),
+                np.isfinite(sci_sigma_pre[:, :, c]) & np.isfinite(u0_c),
                 sci_sigma_pre[:, :, c] / safe_flat[None, :, c],
                 0.0,
             )
             var_in = (float(config.row_smear_weight) ** 2) * np.sum(sig_u_c * sig_u_c, axis=1)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", RuntimeWarning)
-                edge_below = np.nanmedian(star_ex[:, :n_edge_r], axis=1)
-                edge_above = np.nanmedian(star_ex[:, ny - n_edge_r :], axis=1)
+                edge_below = np.nanmedian(star_ex[:, r_lo : r_lo + n_edge_c], axis=1)
+                edge_above = np.nanmedian(star_ex[:, r_hi - n_edge_c : r_hi], axis=1)
             sigma_out = float(config.row_smear_weight) * (
-                float(n_below) * np.where(np.isfinite(edge_below), edge_below, 0.0)
-                + float(n_above) * np.where(np.isfinite(edge_above), edge_above, 0.0)
+                float(n_below_c) * np.where(np.isfinite(edge_below), edge_below, 0.0)
+                + float(n_above_c) * np.where(np.isfinite(edge_above), edge_above, 0.0)
             )
             col_indep_var = var_in + sigma_out * sigma_out
             m_hat[:, c] = off_target_smear + delta_m_in
@@ -714,7 +753,8 @@ def _bridge_bleed_columns(
     use_good: np.ndarray,
     cfg: AlternateSmearConfig,
     precomputed_wing_excess: np.ndarray | None,
-) -> None:
+    allow_defer: bool = False,
+) -> tuple[list[int], list[int]]:
     """Bridge clean flank columns across bleeding columns and solve Huber smear locations."""
     n_t, ny, nx = sci_pre_smear.shape
     n_res = len(resolvable_cols)
@@ -722,6 +762,7 @@ def _bridge_bleed_columns(
     flank_smear_var = np.zeros((n_t, n_res), dtype=np.float64)
     clamp_grad_var = np.zeros((n_t, n_res), dtype=np.float64)
     clean_sub = clean_rows_2d[:, resolvable_cols].copy()
+    deferred_cols: list[int] = []
 
     empty_u = np.zeros((n_t, ny, 0), dtype=np.float64)
     empty_iv = np.zeros((n_t, 0), dtype=np.float64)
@@ -743,7 +784,7 @@ def _bridge_bleed_columns(
                 empty_iv,
                 empty_1d,
             )
-        has_l, c_l, u_l, v_l, s_l = _select_flank_side(
+        row_has_l, cad_has_l, c_l, u_l, v_l, s_l = _select_flank_side(
             ok_l_rev, xs_l_rev, u_l_rev, iv_l_rev, sh_l_rev, cfg.flank_width
         )
 
@@ -761,18 +802,20 @@ def _bridge_bleed_columns(
                 empty_iv,
                 empty_1d,
             )
-        has_r, c_r, u_r, v_r, s_r = _select_flank_side(
+        row_has_r, cad_has_r, c_r, u_r, v_r, s_r = _select_flank_side(
             ok_r, xs_r, u_r_sub, iv_r, sh_r, cfg.flank_width
         )
 
-        both = has_l & has_r
-        only_l = has_l & (~has_r)
-        only_r = has_r & (~has_l)
-        row_has_anchor = clean_sub[:, idx_b] & (has_l | has_r)
+        both = cad_has_l & cad_has_r
+        only_l = cad_has_l & (~cad_has_r)
+        only_r = cad_has_r & (~cad_has_l)
+        row_has_anchor = clean_sub[:, idx_b] & (row_has_l | row_has_r)
 
         if not np.any(row_has_anchor):
             clean_sub[:, idx_b] = False
-            if off_target_smear is not None:
+            if allow_defer:
+                deferred_cols.append(c)
+            elif off_target_smear is not None:
                 m_hat[:, c] = off_target_smear
                 base_off = (
                     np.where(np.isfinite(off_target_smear_err), off_target_smear_err, 0.0)
@@ -787,40 +830,43 @@ def _bridge_bleed_columns(
         clean_sub[:, idx_b] &= row_has_anchor
         if int(np.sum(clean_sub[:, idx_b])) < cfg.min_clean_rows:
             clean_sub[:, idx_b] = False
-            unresolved_col_mask[c] = True
+            if allow_defer:
+                deferred_cols.append(c)
+            else:
+                unresolved_col_mask[c] = True
             continue
 
         alpha = (float(c) - c_l) / np.where(both, c_r - c_l, 1.0)
         u_comb = np.where(
-            both[None, :],
-            (1.0 - alpha[None, :]) * u_l + alpha[None, :] * u_r,
-            np.where(only_l[None, :], u_l, np.where(only_r[None, :], u_r, 0.0)),
+            both,
+            (1.0 - alpha) * u_l + alpha * u_r,
+            np.where(only_l, u_l, np.where(only_r, u_r, np.nan)),
         )
         j_hat[:, :, idx_b] = safe_flat[:, c][None, :] * u_comb
 
         v_indep_comb = np.where(
-            both[None, :],
-            ((1.0 - alpha[None, :]) ** 2) * v_l + (alpha[None, :] ** 2) * v_r,
-            np.where(only_l[None, :], v_l, np.where(only_r[None, :], v_r, 0.0)),
+            both,
+            ((1.0 - alpha) ** 2) * v_l + (alpha**2) * v_r,
+            np.where(only_l, v_l, np.where(only_r, v_r, np.nan)),
         )
         s_comb = np.where(
             both,
             (1.0 - alpha) * s_l + alpha * s_r,
             np.where(only_l, s_l, np.where(only_r, s_r, 0.0)),
         )
-        row_flank_var = v_indep_comb + (s_comb[None, :] ** 2) * shared_off_var[:, None]
+        row_flank_var = v_indep_comb + (s_comb**2) * shared_off_var[:, None]
 
         row_clamp_dist = np.where(
             only_l, np.abs(float(c) - c_l), np.where(only_r, np.abs(float(c) - c_r), 0.0)
         )
         row_grad = np.zeros((n_t, ny), dtype=np.float64)
         r_ok = clean_sub[:, idx_b]
-        clamped_l = np.flatnonzero(r_ok & only_l)
+        clamped_l = np.flatnonzero(r_ok & np.any(only_l, axis=0))
         if clamped_l.size > 0 and c > 0:
             row_grad[:, clamped_l] = _flank_gradient_4col(
                 ok_l_rev, xs_l_rev, u_l_rev, clamped_l, safe_flat[:, c], j_hat[:, :, idx_b]
             )
-        clamped_r = np.flatnonzero(r_ok & only_r)
+        clamped_r = np.flatnonzero(r_ok & np.any(only_r, axis=0))
         if clamped_r.size > 0 and (c + 1 < nx):
             row_grad[:, clamped_r] = _flank_gradient_4col(
                 ok_r, xs_r, u_r_sub, clamped_r, safe_flat[:, c], j_hat[:, :, idx_b]
@@ -828,8 +874,9 @@ def _bridge_bleed_columns(
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
-            flank_smear_var[:, idx_b] = np.nanmedian(row_flank_var[:, r_ok], axis=1)
-            clamped_rows = r_ok & (row_clamp_dist > 0.0)
+            flank_med = np.nanmedian(row_flank_var[:, r_ok], axis=1)
+            flank_smear_var[:, idx_b] = np.where(np.isfinite(flank_med), flank_med, 0.0)
+            clamped_rows = r_ok & np.any(row_clamp_dist > 0.0, axis=0)
             if np.any(clamped_rows):
                 j_med_r = np.nanmedian(j_hat[:, clamped_rows, idx_b], axis=0)
                 if np.any(np.isfinite(j_med_r)):
@@ -840,12 +887,18 @@ def _bridge_bleed_columns(
                     far_clamped = np.flatnonzero(clamped_rows)
                 if far_clamped.size == 0:
                     far_clamped = np.flatnonzero(clamped_rows)
-                grad_term = (row_clamp_dist[None, far_clamped] * row_grad[:, far_clamped]) ** 2
-                clamp_grad_var[:, idx_b] = np.nanmedian(grad_term, axis=1)
+                dist_far = row_clamp_dist[:, far_clamped]
+                grad_term = np.where(
+                    dist_far > 0.0,
+                    (dist_far * row_grad[:, far_clamped]) ** 2,
+                    np.nan,
+                )
+                clamp_med = np.nanmedian(grad_term, axis=1)
+                clamp_grad_var[:, idx_b] = np.where(np.isfinite(clamp_med), clamp_med, 0.0)
 
     active_rel = [i for i in range(n_res) if np.any(clean_sub[:, i])]
     if not active_rel:
-        return
+        return [], deferred_cols
 
     act_cols = [resolvable_cols[i] for i in active_rel]
     j_act = j_hat[:, :, active_rel]
@@ -878,6 +931,7 @@ def _bridge_bleed_columns(
             loc_err[:, k_idx] ** 2 + flank_smear_var[:, rel_i] + clamp_grad_var[:, rel_i]
         )
         m_err[:, col_idx] = np.sqrt(np.maximum(tot_var, 1e-12))
+    return act_cols, deferred_cols
 
 
 def _estimate_alternate_smear_stamp(
@@ -899,6 +953,7 @@ def _estimate_alternate_smear_stamp(
     good_cad_mask: np.ndarray | None = None,
     precomputed_bleed_mask: np.ndarray | None = None,
     precomputed_wing_excess: np.ndarray | None = None,
+    finite_mask_2d: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
     """Estimate concavity-guarded collateral-anchored smear ``M_hat`` across ``(N_t, nx)``."""
     cfg = config if config is not None else AlternateSmearConfig()
@@ -913,18 +968,27 @@ def _estimate_alternate_smear_stamp(
         sat_scale = max(float(np.max(np.abs(fin_sci))) if fin_sci.size > 0 else 1.0, 1.0)
     unres_smear_scale = float(TESS_PARALLEL_SHIFTS) * float(cfg.row_smear_weight) * sat_scale
 
+    use_good = (
+        good_cad_mask
+        if (good_cad_mask is not None and np.any(good_cad_mask))
+        else np.ones(n_t, dtype=bool)
+    )
+    if finite_mask_2d is not None:
+        any_finite_2d = np.asarray(finite_mask_2d, dtype=bool)
+    else:
+        any_finite_2d = np.any(np.isfinite(sci_pre_smear[use_good]), axis=0)
+        if not np.any(any_finite_2d):
+            any_finite_2d = np.any(np.isfinite(sci_pre_smear), axis=0)
+
     clean_rows_2d = _build_clean_rows_2d(
         raw_sat_2d,
         sat_bleed_2d,
         source_mask_2d,
         bleed_dilation_rows=cfg.bleed_dilation_rows,
         min_clean_rows=cfg.min_clean_rows,
+        finite_mask_2d=any_finite_2d,
     )
-    use_good = (
-        good_cad_mask
-        if (good_cad_mask is not None and np.any(good_cad_mask))
-        else np.ones(n_t, dtype=bool)
-    )
+    col_has_fin = np.any(any_finite_2d, axis=0)
     col_has_sci_sat = np.any(raw_sat_2d, axis=0)
     col_has_sm_sat = (
         np.asarray(collat_sm_sat_cols, dtype=bool)
@@ -933,7 +997,7 @@ def _estimate_alternate_smear_stamp(
     )
 
     if precomputed_bleed_mask is not None:
-        c_bleed_mask = np.array(precomputed_bleed_mask, dtype=bool, copy=True)
+        c_bleed_mask = np.array(precomputed_bleed_mask, dtype=bool, copy=True) & col_has_fin
     else:
         if collat_smear_stamp is not None:
             sub_for_bloom = sci_pre_smear[use_good] - collat_smear_stamp[use_good, None, :]
@@ -962,7 +1026,7 @@ def _estimate_alternate_smear_stamp(
                             clean_rows_2d,
                             coherent_spatial_err=coh_err,
                         )
-        c_bleed_mask = col_has_sci_sat | col_has_sm_sat | col_has_bloom
+        c_bleed_mask = (col_has_sci_sat | col_has_sm_sat | col_has_bloom) & col_has_fin
 
     if collat_smear_stamp is not None:
         m_hat = np.array(collat_smear_stamp, dtype=np.float64, copy=True)
@@ -1008,11 +1072,17 @@ def _estimate_alternate_smear_stamp(
         return m_hat, m_err, np.zeros(nx, dtype=bool), zero_floor_clamped
 
     u_anchor_all = (sci_pre_smear - m_hat[:, None, :]) / safe_flat[None, :, :]
-    anchor_pixel_ok = (
-        (~c_bleed_mask)[None, :] & (~strap_col_mask)[None, :] & (~sat_bleed_2d) & (~source_mask_2d)
-    )
-    if not np.any(anchor_pixel_ok) and np.any(~c_bleed_mask):
-        anchor_pixel_ok = (~c_bleed_mask)[None, :] & (~sat_bleed_2d) & (~source_mask_2d)
+    any_anch_fin_2d = np.any(np.isfinite(u_anchor_all[use_good]), axis=0)
+    if not np.any(any_anch_fin_2d):
+        any_anch_fin_2d = np.any(np.isfinite(u_anchor_all), axis=0)
+    if not np.any(any_anch_fin_2d):
+        any_anch_fin_2d = any_finite_2d
+
+    anchor_base_2d = (~sat_bleed_2d) & (~source_mask_2d) & any_anch_fin_2d
+    anchor_col_cand = (~c_bleed_mask) & col_has_fin
+    anchor_pixel_ok = (anchor_col_cand & (~strap_col_mask))[None, :] & anchor_base_2d
+    if not np.any(anchor_pixel_ok) and np.any(anchor_col_cand):
+        anchor_pixel_ok = anchor_col_cand[None, :] & anchor_base_2d
 
     unresolved_col_mask = np.zeros(nx, dtype=bool)
     resolvable_cols: list[int] = []
@@ -1023,7 +1093,7 @@ def _estimate_alternate_smear_stamp(
             resolvable_cols.append(int(c))
 
     if resolvable_cols:
-        _bridge_bleed_columns(
+        solved_p1, deferred_p1 = _bridge_bleed_columns(
             resolvable_cols=resolvable_cols,
             sci_pre_smear=sci_pre_smear,
             sci_sigma_pre=sci_sigma_pre,
@@ -1043,7 +1113,51 @@ def _estimate_alternate_smear_stamp(
             use_good=use_good,
             cfg=cfg,
             precomputed_wing_excess=precomputed_wing_excess,
+            allow_defer=True,
         )
+        if deferred_p1:
+            if solved_p1:
+                u_anchor_all[:, :, solved_p1] = (
+                    sci_pre_smear[:, :, solved_p1] - m_hat[:, None, solved_p1]
+                ) / safe_flat[None, :, solved_p1]
+                indep_m_var[:, solved_p1] = np.where(
+                    np.isfinite(m_err[:, solved_p1]), m_err[:, solved_p1] ** 2, 0.0
+                )
+                col_uses_shared[solved_p1] = False
+                anch_cols_p2 = anchor_col_cand.copy()
+                anch_cols_p2[solved_p1] = True
+                fin_p2 = np.any(np.isfinite(u_anchor_all[use_good]), axis=0)
+                if not np.any(fin_p2):
+                    fin_p2 = any_anch_fin_2d
+                base_p2 = (~sat_bleed_2d) & (~source_mask_2d) & fin_p2
+                anchor_ok_p2 = (anch_cols_p2 & (~strap_col_mask))[None, :] & base_p2
+                if not np.any(anchor_ok_p2):
+                    anchor_ok_p2 = anch_cols_p2[None, :] & base_p2
+            else:
+                anchor_ok_p2 = anchor_pixel_ok
+
+            _bridge_bleed_columns(
+                resolvable_cols=deferred_p1,
+                sci_pre_smear=sci_pre_smear,
+                sci_sigma_pre=sci_sigma_pre,
+                safe_flat=safe_flat,
+                u_anchor_all=u_anchor_all,
+                anchor_pixel_ok=anchor_ok_p2,
+                clean_rows_2d=clean_rows_2d,
+                indep_m_var=indep_m_var,
+                shared_off_var=shared_off_var,
+                col_uses_shared=col_uses_shared,
+                off_target_smear=off_target_smear,
+                off_target_smear_err=off_target_smear_err,
+                unres_smear_scale=unres_smear_scale,
+                m_hat=m_hat,
+                m_err=m_err,
+                unresolved_col_mask=unresolved_col_mask,
+                use_good=use_good,
+                cfg=cfg,
+                precomputed_wing_excess=precomputed_wing_excess,
+                allow_defer=False,
+            )
 
     if np.any(unresolved_col_mask):
         resolved_cols = np.flatnonzero(~unresolved_col_mask)
