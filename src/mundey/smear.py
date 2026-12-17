@@ -1161,7 +1161,12 @@ def _estimate_alternate_smear_stamp(
     finite_mask_2d: np.ndarray | None = None,
     collat_sm_sat_2d: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
-    """Estimate concavity-guarded collateral-anchored smear ``M_hat`` across ``(N_t, nx)``."""
+    """Estimate concavity-guarded collateral-anchored smear ``M_hat`` across ``(N_t, nx)``.
+
+    On one-sided flank-clamped bleed columns, ``m_err`` (propagated to ``SMEAR_ERR``) includes
+    static spatial flank-extrapolation pedestal uncertainty (``clamp_grad_var``) alongside
+    per-cadence shot noise.
+    """
     cfg = config if config is not None else AlternateSmearConfig()
     n_t, ny, nx = sci_pre_smear.shape
     safe_flat = np.where(np.isfinite(flat_2d) & (flat_2d > 0.0), flat_2d, 1.0)

@@ -23,7 +23,7 @@ from mundey.calibration import _dilate_vertical_bool
 from mundey.smear import AlternateSmearConfig, _estimate_alternate_smear_stamp
 
 _PRECISION_SHA256 = "1e37ee94960aece66e0b5a89be4cdcb39132c78106465d2d152d114b4ce7a42f"
-_CONTRACT_SHA256 = "d0a55e3958b2727f157570d9a6c950bd81b2be89d178af66f433bce5bf404795"
+_CONTRACT_SHA256 = "787cb310235d8e9c1ad4a96f9c916e62f82fbcebaf4372ee0a4c574d746b2dea"
 
 
 def test_perigee_glare_full_and_subsector_slice_preserve_live_halo_pixels(
@@ -1225,3 +1225,110 @@ def test_variable_star_90pct_glare_slice_t_crossbar_and_vertical_bleed_taper(
     # Disconnected row 5 of col 5 AND 3% lateral pixel (25, 4) are NOT flooded into SAT_BLEED!
     assert not sat_tp[5, 5]
     assert not sat_tp[25, 4]
+
+
+def test_multichunk_cold_alternate_glare_chunk_keeps_bridged_col_resolved(
+    tpf_builder,
+    tmp_path: Path,
+) -> None:
+    """2-chunk TPF (Chunk 0 bridged, Chunk 1 wide-glare + 1 unbridged frame) stays resolved."""
+    ny, nx, n_cad = 56, 15, 16
+    sm_c0 = 210 - 1 - 44
+
+    for label, final_qual in (("bad_qual_frame", 32), ("flank_sm_sat_frame", 0)):
+        bundle = tpf_builder(
+            tmp_path / f"mc_b2_{label}",
+            col0_1based=210,
+            row0_1based=1993,
+            nx=nx,
+            ny=ny,
+            n_cadences=n_cad,
+            bleed_in_smrow=True,
+            include_bleed=True,
+            flag_bad_cadence=False,
+            noise_sigma=0.8,
+            sky_dark_level=80.0,
+            seed=2020,
+        )
+        with fits.open(bundle.tpf_path, mode="update", memmap=False) as hdul:
+            # Chunk 0 (cads 0..7): clean QUALITY==0, col 7 bridges cleanly from flank columns.
+            # Chunk 1 (cads 8..15): cads 8..14 are wide-field glare; cad 15 is the single
+            # surviving frame in Chunk 1 with unbridged flanks around col 7.
+            hdul[1].data["RAW_CNTS"][8:15, :38, :] = 15_000_000
+            hdul[1].data["QUALITY"][15] = final_qual
+            hdul.flush()
+
+        sm_path = next(bundle.ddir.glob("*-smrow-*-s_col.fits"))
+        with fits.open(sm_path, mode="update", memmap=False) as sh:
+            # Transient local flank smrow saturation across stamp cols 0..14 on cadence 15
+            # (<1% of 2048-col register -> not wide glare, leaves col 7 unanchored in Chunk 1)
+            sh[1].data["SMROW_RAW"][15, :, sm_c0 : sm_c0 + nx] = 15_000_000
+            sh.flush()
+
+        cache_dir = tmp_path / f"cache_{label}"
+        cal_cold = recalibrate_tpf(
+            bundle.tpf_path,
+            ddir=bundle.ddir,
+            cache_dir=cache_dir,
+            smear="alternate",
+            chunk_rows=8,
+            offline=True,
+        )
+        cal_warm = recalibrate_tpf(
+            bundle.tpf_path,
+            ddir=bundle.ddir,
+            cache_dir=cache_dir,
+            smear="alternate",
+            chunk_rows=8,
+            offline=True,
+        )
+
+        clean_rows_c7 = ~_dilate_vertical_bool(bundle.bleed_mask[:, 7 : 8], radius=2)[:, 0]
+        truth_c7 = (bundle.true_star_cube + bundle.true_sky_cube)[:8, clean_rows_c7, 7]
+        for cal_i in (cal_cold, cal_warm):
+            pq = read_pixel_quality(cal_i)
+            unres = (pq & int(PixelQuality.SMEAR_UNRESOLVED)) != 0
+            assert not np.any(unres)
+
+            flux = cal_i.hdu[1].data["FLUX"]
+            ferr = cal_i.hdu[1].data["FLUX_ERR"]
+            serr = read_smear_err(cal_i, apply_quality_mask=False)
+            assert serr is not None
+
+            # Chunk 0 (cads 0..7) on col 7 is finite, bridged accurately, and has low SMEAR_ERR
+            assert np.all(np.isfinite(flux[:8, clean_rows_c7, 7]))
+            assert float(np.median(np.abs(flux[:8, clean_rows_c7, 7] - truth_c7))) < 6.0
+            assert float(np.median(serr[:8, 7])) < 10.0
+
+            # Chunk 1 (wide-glare cads 8..14 AND unbridged frame 15) is completely NaN
+            assert np.all(np.isnan(flux[8:]))
+            assert np.all(np.isnan(ferr[8:]))
+            assert np.all(np.isnan(serr[8:]))
+
+
+def test_v202_contract_write_lightcurve_fits_preserves_smearmod_and_version(
+    tmp_path: Path,
+) -> None:
+    """v2.0.2 version metadata and write_lightcurve_fits SMEARMOD round-trip hold."""
+    from astropy import units as u
+    from astropy.time import Time
+
+    from mundey._contract import write_lightcurve_fits
+
+    assert mundey.__version__ == "2.0.2"
+
+    t_btjd = Time(np.linspace(1816.0, 1817.0, 8), format="btjd", scale="tdb")
+    lc = lk.TessLightCurve(
+        time=t_btjd,
+        flux=np.ones(8, dtype=np.float64) * (u.electron / u.s),
+        flux_err=np.full(8, 1e-3, dtype=np.float64) * (u.electron / u.s),
+    )
+    lc.meta["SMEARMOD"] = "alternate"
+    lc.meta["BKGSUB"] = True
+
+    out_fits = write_lightcurve_fits(lc, tmp_path / "lc_smearmod.fits")
+    hdr0 = fits.getheader(out_fits, 0)
+    assert hdr0["SMEARMOD"] == "alternate"
+    assert int(hdr0["HALOCVER"]) == 1
+    assert bool(hdr0["BKGSUB"]) is True
+

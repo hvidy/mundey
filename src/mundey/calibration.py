@@ -3338,11 +3338,17 @@ def _run_cold_alternate_pass(
     m_hat_stamp = np.full((ctx.n_tpf, ctx.nx), np.nan, dtype=np.float64)
     m_err_stamp = np.full((ctx.n_tpf, ctx.nx), np.nan, dtype=np.float64)
     cal_smear_err = np.full((ctx.n_tpf, ctx.nx), np.nan, dtype=np.float64)
-    unresolved_cols = np.zeros(ctx.nx, dtype=bool)
+    has_any_clean_sector = bool(np.any(good_cad & (~wide_glare_cad)))
+    col_ever_clean_fin = np.zeros(ctx.nx, dtype=bool)
+    col_ever_clean_resolved = np.zeros(ctx.nx, dtype=bool)
+    col_ever_any_fin = np.zeros(ctx.nx, dtype=bool)
+    col_ever_any_resolved = np.zeros(ctx.nx, dtype=bool)
+    chunk_unres_list: list[tuple[int, int, np.ndarray]] = []
     for t0 in range(0, ctx.n_tpf, chunk_rows):
         t1 = min(t0 + chunk_rows, ctx.n_tpf)
         e_c, sig_c, sat_c = _calibrate_presmear_chunk(ctx, out_params, combined_matched, t0, t1)
         glare_c = wide_glare_cad[t0:t1]
+        clean_c = good_cad[t0:t1] & (~glare_c)
         trans_c = _build_transient_sci_mask_chunk(
             sat_c & np.isfinite(e_c), raw_sat_2d, ctx.col_outputs, glare_c
         )
@@ -3361,7 +3367,7 @@ def _run_cold_alternate_pass(
             strap_col_mask=ctx.strap_col_mask,
             source_mask_2d=ctx.source_mask_2d,
             config=alt_cfg,
-            good_cad_mask=good_cad[t0:t1] & (~glare_c),
+            good_cad_mask=clean_c,
             precomputed_bleed_mask=c_bleed_mask,
             finite_mask_2d=any_finite_2d,
             collat_sm_sat_2d=collat_sm_sat_2d[t0:t1],
@@ -3370,8 +3376,15 @@ def _run_cold_alternate_pass(
             mh_c[glare_c, :] = np.nan
             me_c[glare_c, :] = np.nan
         m_hat_stamp[t0:t1], m_err_stamp[t0:t1] = mh_c, me_c
-        if np.any(np.isfinite(e_masked_c)):
-            unresolved_cols |= unres_c
+        col_fin_all_c = np.any(np.isfinite(e_masked_c), axis=(0, 1))
+        if np.any(col_fin_all_c):
+            col_ever_any_fin |= col_fin_all_c
+            col_ever_any_resolved |= col_fin_all_c & (~unres_c)
+            chunk_unres_list.append((t0, t1, unres_c.copy()))
+        if np.any(clean_c):
+            col_fin_clean_c = np.any(np.isfinite(e_masked_c[clean_c]), axis=(0, 1))
+            col_ever_clean_fin |= col_fin_clean_c
+            col_ever_clean_resolved |= col_fin_clean_c & (~unres_c)
         cse_c = me_c / smear_rate_denom
         if not np.all(combined_matched[t0:t1]):
             cse_c[~combined_matched[t0:t1]] = np.nan
@@ -3388,6 +3401,28 @@ def _run_cold_alternate_pass(
             matched_c=combined_matched[t0:t1],
             transient_mask_c=trans_c,
         )
+
+    if has_any_clean_sector and np.any(col_ever_clean_fin):
+        unresolved_cols = c_bleed_mask & col_ever_clean_fin & (~col_ever_clean_resolved)
+    else:
+        unresolved_cols = c_bleed_mask & col_ever_any_fin & (~col_ever_any_resolved)
+
+    has_ferr = "FLUX_ERR" in (ctx.hdul[1].data.names or ())
+    for t0, t1, unres_c in chunk_unres_list:
+        trans_unres_c = unres_c & (~unresolved_cols)
+        if not np.any(trans_unres_c):
+            continue
+        m_hat_stamp[t0:t1, trans_unres_c] = np.nan
+        m_err_stamp[t0:t1, trans_unres_c] = np.nan
+        cal_smear_err[t0:t1, trans_unres_c] = np.nan
+        flux_upd = np.asarray(ctx.hdul[1].data["FLUX"][t0:t1], dtype=np.float32).copy()
+        flux_upd[:, :, trans_unres_c] = np.float32(np.nan)
+        ctx.hdul[1].data["FLUX"][t0:t1] = flux_upd
+        if has_ferr:
+            ferr_upd = np.asarray(ctx.hdul[1].data["FLUX_ERR"][t0:t1], dtype=np.float32).copy()
+            ferr_upd[:, :, trans_unres_c] = np.float32(np.nan)
+            ctx.hdul[1].data["FLUX_ERR"][t0:t1] = ferr_upd
+
     return m_hat_stamp, m_err_stamp, cal_smear_err, unresolved_cols
 
 
