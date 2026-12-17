@@ -2389,11 +2389,28 @@ def _refine_wide_glare_cadences(
     core_cols = (max_col_fin > 0) & (
         base_col >= np.maximum(1, np.ceil(0.50 * max_col_fin)).astype(np.int64)
     )
-    if int(np.sum(core_cols)) >= max(3, (nx + 1) // 2) and (core_cols[0] or core_cols[-1]):
-        core_cols = np.zeros(nx, dtype=bool)
-        base_col[:] = 0
-        base_l_bdy[:] = 0
-        base_r_bdy[:] = 0
+    act_cols_idx = np.flatnonzero(max_col_fin >= 3)
+    if act_cols_idx.size >= 4:
+        c_left = int(act_cols_idx[0])
+        c_right = int(act_cols_idx[-1])
+        if (c_right - c_left) >= 3:
+            b_thr = np.maximum(2, np.minimum(10, np.ceil(0.15 * max_col_fin))).astype(np.int64)
+            both_perim_sat = (base_l_bdy[c_left] >= b_thr[c_left]) and (
+                base_r_bdy[c_right] >= b_thr[c_right]
+            )
+            non_unimodal = (base_l_bdy[c_left] >= base_col[int(act_cols_idx[1])]) or (
+                base_r_bdy[c_right] >= base_col[int(act_cols_idx[-2])]
+            )
+            if (
+                both_perim_sat
+                and non_unimodal
+                and int(np.sum(base_col[act_cols_idx] >= b_thr[act_cols_idx]))
+                >= max(3, (act_cols_idx.size + 1) // 2)
+            ):
+                core_cols[:] = False
+                base_col[:] = 0
+                base_l_bdy[:] = 0
+                base_r_bdy[:] = 0
 
     dil_core = core_cols.copy()
     dil_core[1:] |= core_cols[:-1]
@@ -2407,13 +2424,13 @@ def _refine_wide_glare_cadences(
 
     has_l_bdy = l_fin >= 3
     has_r_bdy = r_fin >= 3
-    # When a boundary column already has stationary stellar PSF-wing saturation (base_*_bdy > 0),
-    # require outward-nondecreasing excess so inward-peaked stellar variability cannot trigger.
+    # Require outward-nondecreasing exterior-perimeter excess unconditionally so inward-peaked
+    # radial PSF expansion on variable bright stars never triggers wide-field glare blanking.
     zero_col = np.zeros((n_tpf, 1), dtype=np.int64)
     inward_r_for_l = np.concatenate([excess_sat[:, 1:], zero_col], axis=1)
     inward_l_for_r = np.concatenate([zero_col, excess_sat[:, :-1]], axis=1)
-    ext_l_ok = has_l_bdy & ((base_l_bdy == 0)[None, :] | (excess_l_sat >= inward_r_for_l))
-    ext_r_ok = has_r_bdy & ((base_r_bdy == 0)[None, :] | (excess_r_sat >= inward_l_for_r))
+    ext_l_ok = has_l_bdy & (excess_l_sat >= inward_r_for_l)
+    ext_r_ok = has_r_bdy & (excess_r_sat >= inward_l_for_r)
     ext_bdy_sat = np.maximum(
         np.where(ext_l_ok, excess_l_sat, 0),
         np.where(ext_r_ok, excess_r_sat, 0),
@@ -2440,8 +2457,8 @@ def _refine_wide_glare_cadences(
     thresh_r10 = np.maximum(
         2, np.minimum(6, np.ceil(0.10 * np.maximum(r_fin - base_r_bdy[None, :], 0)))
     ).astype(np.int64)
-    left_hit = noncore_col & has_l_bdy & (excess_l_sat >= thresh_l10)
-    right_hit = noncore_col & has_r_bdy & (excess_r_sat >= thresh_r10)
+    left_hit = noncore_col & ext_l_ok & (excess_l_sat >= thresh_l10)
+    right_hit = noncore_col & ext_r_ok & (excess_r_sat >= thresh_r10)
     has_left = np.any(left_hit, axis=1)
     has_right = np.any(right_hit, axis=1)
     min_left_c = np.argmax(left_hit, axis=1)
@@ -2486,6 +2503,7 @@ def _recurrent_sm_sat_cols(
     clean_good: np.ndarray,
     *,
     raw_sat_2d: np.ndarray | None = None,
+    upper_ccd: bool = False,
 ) -> np.ndarray:
     """Flag collateral smear columns with clustered/persistent stellar bleed on clean cadences."""
     nx = collat_sm_sat_2d.shape[1]
@@ -2496,22 +2514,31 @@ def _recurrent_sm_sat_cols(
     fin_cnt = np.sum(fin_g, axis=0)
     sat_cnt = np.sum(sat_g, axis=0)
     min_rec = np.maximum(2, np.ceil(0.15 * fin_cnt)).astype(np.int64)
-    has_consec = (
-        np.any(sat_g[:-1] & sat_g[1:], axis=0)
-        if sat_g.shape[0] >= 2
+    # Evaluate consecutive runs on the uncompressed original cadence index so glare-separated
+    # pairs never look adjacent, and require >= 3 consecutive original-index cadences with a
+    # minimum cluster count (or upper-CCD top-row science bleed) to reject 2-cadence blips.
+    sat_orig = clean_good[:, None] & collat_sm_sat_2d & np.isfinite(collat_smear_stamp)
+    has_run3 = (
+        np.any(sat_orig[:-2] & sat_orig[1:-1] & sat_orig[2:], axis=0)
+        if sat_orig.shape[0] >= 3
         else np.zeros(nx, dtype=bool)
     )
-    sci_adj = np.zeros(nx, dtype=bool)
-    if raw_sat_2d is not None and raw_sat_2d.shape[1] == nx:
-        sci_cols = np.any(raw_sat_2d, axis=0)
-        sci_adj = sci_cols.copy()
-        if nx > 1:
-            sci_adj[1:] |= sci_cols[:-1]
-            sci_adj[:-1] |= sci_cols[1:]
+    min_cluster = np.maximum(4, np.ceil(0.01 * fin_cnt)).astype(np.int64)
+    sci_top_bleed = (
+        np.asarray(raw_sat_2d[-1, :], dtype=bool)
+        if (
+            upper_ccd
+            and raw_sat_2d is not None
+            and raw_sat_2d.ndim == 2
+            and raw_sat_2d.shape[0] > 0
+            and raw_sat_2d.shape[1] == nx
+        )
+        else np.zeros(nx, dtype=bool)
+    )
     return (
         (sat_cnt >= min_rec)
-        | has_consec
-        | (sci_adj & (sat_cnt >= 2))
+        | (has_run3 & (sat_cnt >= min_cluster))
+        | (sci_top_bleed & has_run3)
         | ((fin_cnt > 0) & (fin_cnt <= 2) & (sat_cnt >= 1))
     )
 
@@ -3235,7 +3262,11 @@ def _scan_pass1_bloom(
     raw_sat_2d = _recurrent_connected_raw_sat_2d(sat_count_2d, fin_count_2d)
     sat_bleed_2d = _build_sat_bleed_mask_from_raw_sat(raw_sat_2d, ctx.col_outputs)
     collat_sm_sat_cols = _recurrent_sm_sat_cols(
-        collat_sm_sat_2d, collat_smear_stamp, clean_good, raw_sat_2d=raw_sat_2d
+        collat_sm_sat_2d,
+        collat_smear_stamp,
+        clean_good,
+        raw_sat_2d=raw_sat_2d,
+        upper_ccd=(ctx.y1_ccd0 + ctx.ny >= 2048),
     )
     clean_rows_2d = _build_clean_rows_2d(
         raw_sat_2d, sat_bleed_2d, ctx.source_mask_2d, finite_mask_2d=any_finite_2d
@@ -3339,10 +3370,10 @@ def _run_cold_alternate_pass(
     m_err_stamp = np.full((ctx.n_tpf, ctx.nx), np.nan, dtype=np.float64)
     cal_smear_err = np.full((ctx.n_tpf, ctx.nx), np.nan, dtype=np.float64)
     has_any_clean_sector = bool(np.any(good_cad & (~wide_glare_cad)))
-    col_ever_clean_fin = np.zeros(ctx.nx, dtype=bool)
-    col_ever_clean_resolved = np.zeros(ctx.nx, dtype=bool)
-    col_ever_any_fin = np.zeros(ctx.nx, dtype=bool)
-    col_ever_any_resolved = np.zeros(ctx.nx, dtype=bool)
+    n_clean_fin_col = np.zeros(ctx.nx, dtype=np.int64)
+    n_clean_resolved_col = np.zeros(ctx.nx, dtype=np.int64)
+    n_any_fin_col = np.zeros(ctx.nx, dtype=np.int64)
+    n_any_resolved_col = np.zeros(ctx.nx, dtype=np.int64)
     chunk_unres_list: list[tuple[int, int, np.ndarray]] = []
     for t0 in range(0, ctx.n_tpf, chunk_rows):
         t1 = min(t0 + chunk_rows, ctx.n_tpf)
@@ -3376,15 +3407,16 @@ def _run_cold_alternate_pass(
             mh_c[glare_c, :] = np.nan
             me_c[glare_c, :] = np.nan
         m_hat_stamp[t0:t1], m_err_stamp[t0:t1] = mh_c, me_c
-        col_fin_all_c = np.any(np.isfinite(e_masked_c), axis=(0, 1))
-        if np.any(col_fin_all_c):
-            col_ever_any_fin |= col_fin_all_c
-            col_ever_any_resolved |= col_fin_all_c & (~unres_c)
+        cad_fin_c = np.any(np.isfinite(e_masked_c), axis=1)
+        if np.any(cad_fin_c):
+            cnt_any = np.sum(cad_fin_c, axis=0)
+            n_any_fin_col += cnt_any
+            n_any_resolved_col += np.where(unres_c, 0, cnt_any)
             chunk_unres_list.append((t0, t1, unres_c.copy()))
         if np.any(clean_c):
-            col_fin_clean_c = np.any(np.isfinite(e_masked_c[clean_c]), axis=(0, 1))
-            col_ever_clean_fin |= col_fin_clean_c
-            col_ever_clean_resolved |= col_fin_clean_c & (~unres_c)
+            cnt_clean = np.sum(cad_fin_c[clean_c], axis=0)
+            n_clean_fin_col += cnt_clean
+            n_clean_resolved_col += np.where(unres_c, 0, cnt_clean)
         cse_c = me_c / smear_rate_denom
         if not np.all(combined_matched[t0:t1]):
             cse_c[~combined_matched[t0:t1]] = np.nan
@@ -3402,10 +3434,15 @@ def _run_cold_alternate_pass(
             transient_mask_c=trans_c,
         )
 
-    if has_any_clean_sector and np.any(col_ever_clean_fin):
-        unresolved_cols = c_bleed_mask & col_ever_clean_fin & (~col_ever_clean_resolved)
-    else:
-        unresolved_cols = c_bleed_mask & col_ever_any_fin & (~col_ever_any_resolved)
+    # Stamp SMEAR_UNRESOLVED whenever a bleed column is unresolved on > 20% of its clean
+    # non-glare finite cadences (5 * resolved < 4 * fin), reserving per-chunk NaN blanking
+    # strictly for <= 20%-duty transient unresolved chunks.
+    unres_per_col = np.where(
+        has_any_clean_sector & (n_clean_fin_col > 0),
+        (5 * n_clean_resolved_col) < (4 * n_clean_fin_col),
+        (n_any_fin_col > 0) & ((5 * n_any_resolved_col) < (4 * n_any_fin_col)),
+    )
+    unresolved_cols = c_bleed_mask & unres_per_col
 
     has_ferr = "FLUX_ERR" in (ctx.hdul[1].data.names or ())
     for t0, t1, unres_c in chunk_unres_list:
@@ -3523,7 +3560,11 @@ def _apply_fixed_smear_chunks(
         )
         if collat_sm_sat_2d is not None and collat_smear_stamp is not None:
             sm_cols = _recurrent_sm_sat_cols(
-                collat_sm_sat_2d, collat_smear_stamp, clean_good, raw_sat_2d=raw_sat_2d
+                collat_sm_sat_2d,
+                collat_smear_stamp,
+                clean_good,
+                raw_sat_2d=raw_sat_2d,
+                upper_ccd=(ctx.y1_ccd0 + ctx.ny >= 2048),
             )
             trans_sm = collat_sm_sat_2d & (~sm_cols)[None, :]
             if np.any(trans_sm):
@@ -3570,7 +3611,11 @@ def _apply_fixed_smear_chunks(
 
     if collat_sm_sat_2d is not None and collat_smear_stamp is not None:
         sm_cols = _recurrent_sm_sat_cols(
-            collat_sm_sat_2d, collat_smear_stamp, clean_good, raw_sat_2d=raw_sat_2d
+            collat_sm_sat_2d,
+            collat_smear_stamp,
+            clean_good,
+            raw_sat_2d=raw_sat_2d,
+            upper_ccd=(ctx.y1_ccd0 + ctx.ny >= 2048),
         )
         trans_sm_all_mc: np.ndarray | None = collat_sm_sat_2d & (~sm_cols)[None, :]
         if np.any(trans_sm_all_mc):

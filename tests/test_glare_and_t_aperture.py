@@ -1332,3 +1332,409 @@ def test_v202_contract_write_lightcurve_fits_preserves_smearmod_and_version(
     assert int(hdr0["HALOCVER"]) == 1
     assert bool(hdr0["BKGSUB"]) is True
 
+
+def test_edge_clipped_star_radial_variable_star_and_40pct_100pct_glare_slice(
+    tpf_builder,
+    tmp_path: Path,
+) -> None:
+    """Edge-clipped & radially expanding variable stars stay finite; 40% glare slice NaNs."""
+    # 1. Glare-free asymmetrically cropped 40 x 5 stamp where a bright star saturates 3/5 (>=60%)
+    # columns at 55% height touching col 0 (n_sat = [22, 22, 22, 0, 0]) while col 4 is clean!
+    b_edge = tpf_builder(
+        tmp_path / "edge_clipped_5col",
+        col0_1based=210,
+        row0_1based=400,
+        nx=5,
+        ny=40,
+        n_cadences=20,
+        bleed_in_smrow=False,
+        include_bleed=False,
+        flag_bad_cadence=False,
+        noise_sigma=0.8,
+        sky_dark_level=65.0,
+        seed=401,
+    )
+    with fits.open(b_edge.tpf_path, mode="update", memmap=False) as hdul:
+        hdul[1].data["RAW_CNTS"][:, 9:31, :3] = 15_000_000  # 22/40 rows = 55% on cols 0..2
+        hdul.flush()
+
+    cal_edge = recalibrate_tpf(
+        b_edge.tpf_path,
+        ddir=b_edge.ddir,
+        cache_dir=tmp_path / "c_edge",
+        smear="standard",
+        offline=True,
+    )
+    pq_edge = read_pixel_quality(cal_edge)
+    assert np.all(np.isfinite(cal_edge.hdu[1].data["FLUX"]))
+    assert np.all((pq_edge[9:31, :3] & int(PixelQuality.SAT_BLEED)) != 0)
+    assert np.all((pq_edge[:, 4] & int(PixelQuality.SAT_BLEED)) == 0)
+    desm_edge = desmear_calibrated_cutout(cal_edge)
+    assert np.all(np.isfinite(desm_edge.hdu[1].data["FLUX"]))
+
+    # 2. Radially expanding pulsating/eclipsing bright star on a 30 x 11 stamp whose minimum
+    # light leaves both boundaries unsaturated ([0,0,0,0,5,10,5,0,0,0,0]) and whose maximum
+    # light expands inward-peaked saturation all the way to cols 0 and 10
+    # ([4, 9, 15, 20, 22, 24, 22, 20, 15, 9, 4])!
+    b_rad = tpf_builder(
+        tmp_path / "radial_var_star",
+        col0_1based=210,
+        row0_1based=500,
+        nx=11,
+        ny=30,
+        n_cadences=30,
+        bleed_in_smrow=False,
+        include_bleed=False,
+        flag_bad_cadence=False,
+        noise_sigma=0.8,
+        sky_dark_level=60.0,
+        seed=402,
+    )
+    min_cads = np.arange(0, 10, dtype=int)
+    max_cads = np.arange(10, 30, dtype=int)
+    min_heights = (0, 0, 0, 0, 5, 10, 5, 0, 0, 0, 0)
+    max_heights = (4, 9, 15, 20, 22, 24, 22, 20, 15, 9, 4)
+    with fits.open(b_rad.tpf_path, mode="update", memmap=False) as hdul:
+        raw_r = hdul[1].data["RAW_CNTS"].copy()
+        raw_r[max_cads] = (
+            209700 + np.maximum(raw_r[max_cads].astype(np.int64) - 209700, 0) * 4
+        ).astype(raw_r.dtype)
+        for c_i, h_min in enumerate(min_heights):
+            if h_min > 0:
+                y0 = (30 - h_min) // 2
+                raw_r[min_cads, y0 : y0 + h_min, c_i] = 15_000_000
+        for c_i, h_max in enumerate(max_heights):
+            y0 = (30 - h_max) // 2
+            raw_r[max_cads, y0 : y0 + h_max, c_i] = 15_000_000
+        hdul[1].data["RAW_CNTS"] = raw_r
+        hdul.flush()
+
+    cal_rad = recalibrate_tpf(
+        b_rad.tpf_path,
+        ddir=b_rad.ddir,
+        cache_dir=tmp_path / "c_rad",
+        smear="standard",
+        offline=True,
+    )
+    assert np.all(np.isfinite(cal_rad.hdu[1].data["FLUX"]))
+    assert np.all(np.isfinite(read_smear_err(cal_rad, apply_quality_mask=False)))
+    desm_rad = desmear_calibrated_cutout(cal_rad)
+    assert np.all(np.isfinite(desm_rad.hdu[1].data["FLUX"]))
+
+    # 3. Genuine 100%-glared sub-sector slice at 40% height (20/50 rows < 50% across all cols)
+    b_100 = tpf_builder(
+        tmp_path / "slice_100pct_40h",
+        col0_1based=210,
+        row0_1based=250,
+        nx=11,
+        ny=50,
+        n_cadences=8,
+        bleed_in_smrow=False,
+        include_bleed=False,
+        flag_bad_cadence=False,
+        noise_sigma=0.8,
+        sky_dark_level=70.0,
+        seed=403,
+    )
+    with fits.open(b_100.tpf_path, mode="update", memmap=False) as hdul:
+        hdul[1].data["RAW_CNTS"][:, :20, :] = 15_000_000  # 40% height across 100% of cadences
+        hdul.flush()
+
+    cal_100 = recalibrate_tpf(
+        b_100.tpf_path,
+        ddir=b_100.ddir,
+        cache_dir=tmp_path / "c_100",
+        smear="standard",
+        offline=True,
+    )
+    assert np.all(np.isnan(cal_100.hdu[1].data["FLUX"]))
+    assert np.all(np.isnan(read_smear_err(cal_100, apply_quality_mask=False)))
+
+
+def test_nonconsecutive_smrow_cr_hits_respect_ccid80_channel_stops_and_lower_ccd(
+    tpf_builder,
+    tmp_path: Path,
+) -> None:
+    """Isolated non-consecutive SMROW CR spikes neither flip lower-CCD SMEARMOD nor evict flanks."""
+    sm_c0 = 210 - 1 - 44
+    cr_cads = np.array([3, 17, 31], dtype=int)  # 3 non-consecutive CR spikes out of 40 (< 15%)
+
+    # 1. Lower-CCD bright star (row0=100, ny=50 -> ends at row 149 << 2048) under smear="automatic"
+    # with 3 non-consecutive CR spikes on its core raw_sat_2d column (col 5): must stay "standard"!
+    b_low = tpf_builder(
+        tmp_path / "low_ccd_cr",
+        col0_1based=210,
+        row0_1based=100,
+        nx=11,
+        ny=50,
+        n_cadences=40,
+        bleed_in_smrow=False,
+        include_bleed=True,
+        flag_bad_cadence=False,
+        noise_sigma=0.8,
+        sky_dark_level=70.0,
+        seed=404,
+    )
+    sm_low = next(b_low.ddir.glob("*-smrow-*-s_col.fits"))
+    with fits.open(sm_low, mode="update", memmap=False) as sh:
+        sh[1].data["SMROW_RAW"][cr_cads, 4, sm_c0 + 5] = 15_000_000
+        sh.flush()
+
+    cal_low = recalibrate_tpf(
+        b_low.tpf_path,
+        ddir=b_low.ddir,
+        cache_dir=tmp_path / "c_low_cr",
+        smear="automatic",
+        offline=True,
+    )
+    assert cal_low.hdu[0].header["SMEARMOD"] == "standard"
+    assert np.all(np.isnan(cal_low.hdu[1].data["FLUX"][cr_cads, :, 5]))
+    clean_low = np.setdiff1d(np.arange(40), cr_cads)
+    assert np.all(np.isfinite(cal_low.hdu[1].data["FLUX"][clean_low, :, 5]))
+
+    # 2. Upper-CCD bright star (row0=1993, ny=56 -> row 2048) under smear="alternate" with 3
+    # non-consecutive CR spikes on clean flank anchor col 6 (±1 adjacent to core bleed col 7):
+    # col 6 must NOT be evicted into c_bleed_mask; only cr_cads on col 6 are NaN!
+    b_up = tpf_builder(
+        tmp_path / "up_ccd_flank_cr",
+        col0_1based=210,
+        row0_1based=1993,
+        nx=15,
+        ny=56,
+        n_cadences=40,
+        bleed_in_smrow=True,
+        include_bleed=True,
+        flag_bad_cadence=False,
+        noise_sigma=0.8,
+        sky_dark_level=75.0,
+        seed=405,
+    )
+    # Core bleed is on col 7; inject 3 non-consecutive CR hits on adjacent clean flank col 6,
+    # a glare-separated pair [1, 3] (glared cad 2) on col 2, and a 2-cadence blip [10, 11] on col 3!
+    assert not np.any(b_up.bleed_mask[:, 6])
+    with fits.open(b_up.tpf_path, mode="update", memmap=False) as hdul:
+        hdul[1].data["RAW_CNTS"][2, :38, :] = 15_000_000
+        hdul.flush()
+    sm_up = next(b_up.ddir.glob("*-smrow-*-s_col.fits"))
+    with fits.open(sm_up, mode="update", memmap=False) as sh:
+        sh[1].data["SMROW_RAW"][cr_cads, 3, sm_c0 + 6] = 15_000_000
+        sh[1].data["SMROW_RAW"][[1, 3], 4, sm_c0 + 2] = 15_000_000
+        sh[1].data["SMROW_RAW"][[10, 11], 4, sm_c0 + 3] = 15_000_000
+        sh.flush()
+
+    cal_up = recalibrate_tpf(
+        b_up.tpf_path,
+        ddir=b_up.ddir,
+        cache_dir=tmp_path / "c_up_cr",
+        smear="alternate",
+        offline=True,
+    )
+    assert np.all(np.isnan(cal_up.hdu[1].data["FLUX"][cr_cads, :, 6]))
+    assert np.all(np.isnan(read_smear_err(cal_up, apply_quality_mask=False)[cr_cads, 6]))
+    clean_up6 = np.setdiff1d(np.arange(40), np.append(cr_cads, 2))
+    assert np.all(np.isfinite(cal_up.hdu[1].data["FLUX"][clean_up6, :, 6]))
+    clean_up7 = np.setdiff1d(np.arange(40), [2])
+    assert np.all(np.isfinite(cal_up.hdu[1].data["FLUX"][clean_up7, :, 7]))
+    assert np.all(np.isnan(cal_up.hdu[1].data["FLUX"][[1, 3], :, 2]))
+    assert np.all(np.isfinite(cal_up.hdu[1].data["FLUX"][[4, 5, 6], :, 2]))
+    assert np.all(np.isnan(cal_up.hdu[1].data["FLUX"][[10, 11], :, 3]))
+    assert np.all(np.isfinite(cal_up.hdu[1].data["FLUX"][[12, 13, 14], :, 3]))
+
+
+def test_multichunk_partial_flank_sat_chunk_invariance_and_per_col_unres_fallback(
+    tpf_builder,
+    tmp_path: Path,
+) -> None:
+    """chunk_rows=8 matches chunk_rows=16 on mixed flank-sat chunks; per-col fallback holds."""
+    ny, nx = 60, 15
+    sm_c0 = 210 - 1 - 44
+
+    # 1. T-shaped stamp where T-shaft spans cols 6..9 on rows 0..21 & 37..59, crossbar spans
+    # rows 22..36 across all cols 0..14, and central col 7 bleeds across rows 19..41 (LDE-dilating
+    # to col 8 in Output A, leaving col 7 clean rows strictly inside the T-shaft where cols 6 & 9
+    # are the shaft flank anchors!).
+    t_unalloc = np.zeros((ny, nx), dtype=bool)
+    t_unalloc[:22, :6] = True
+    t_unalloc[37:, :6] = True
+    t_unalloc[:22, 10:] = True
+    t_unalloc[37:, 10:] = True
+
+    b_mix = tpf_builder(
+        tmp_path / "mc_mixed_chunk",
+        col0_1based=210,
+        row0_1based=1989,
+        nx=nx,
+        ny=ny,
+        n_cadences=24,
+        bleed_in_smrow=False,
+        include_bleed=False,
+        flag_bad_cadence=False,
+        noise_sigma=0.6,
+        sky_dark_level=80.0,
+        seed=406,
+    )
+    glare_mix = np.array([12, 14, 15, 16, 17, 18, 20, 21, 22], dtype=int)
+    flank_cr_mix = np.array([13, 19], dtype=int)  # 2 / 15 = 13.3% < 15% (min_rec = 3)
+    with fits.open(b_mix.tpf_path, mode="update", memmap=False) as hdul:
+        raw_m = hdul[1].data["RAW_CNTS"].copy()
+        raw_m[:, 19:42, 7] = 15_000_000
+        # Chunk 1 (cads 12..23): 9 wide-field glare frames; 2 non-consecutive transient flank
+        # smrow saturation frames [13, 19] on shaft cols 6..9 (2/3 > 50% of Chunk 1's
+        # active_good cadences [13, 19, 23]!), plus 1 clean anchorable frame [23]!
+        raw_m[glare_mix, 22:37, :] = 15_000_000
+        raw_m[:, t_unalloc] = -1
+        hdul[1].data["RAW_CNTS"] = raw_m
+        hdul.flush()
+
+    sm_mix = next(b_mix.ddir.glob("*-smrow-*-s_col.fits"))
+    with fits.open(sm_mix, mode="update", memmap=False) as sh:
+        sh[1].data["SMROW_RAW"][:, :, sm_c0 + 7] = 15_000_000
+        # Saturate shaft anchor columns (6, 8, 9) in SMROW_RAW on flank_cr_mix [13, 19]
+        sh[1].data["SMROW_RAW"][flank_cr_mix, :, sm_c0 + 6] = 15_000_000
+        sh[1].data["SMROW_RAW"][flank_cr_mix, :, sm_c0 + 8 : sm_c0 + 10] = 15_000_000
+        sh.flush()
+
+    cal_c24 = recalibrate_tpf(
+        b_mix.tpf_path,
+        ddir=b_mix.ddir,
+        cache_dir=tmp_path / "c_mix24",
+        smear="alternate",
+        chunk_rows=24,
+        offline=True,
+    )
+    cal_c12 = recalibrate_tpf(
+        b_mix.tpf_path,
+        ddir=b_mix.ddir,
+        cache_dir=tmp_path / "c_mix12",
+        smear="alternate",
+        chunk_rows=12,
+        offline=True,
+    )
+    np.testing.assert_array_equal(read_pixel_quality(cal_c12), read_pixel_quality(cal_c24))
+    assert not np.any((read_pixel_quality(cal_c12) & int(PixelQuality.SMEAR_UNRESOLVED)) != 0)
+    f12 = cal_c12.hdu[1].data["FLUX"]
+    f24 = cal_c24.hdu[1].data["FLUX"]
+    # Cadence 23 on col 7 clean shaft rows MUST stay finite in chunk_rows=12 matching chunk_rows=24!
+    assert np.all(np.isfinite(f12[23, :16, 7]))
+    assert np.all(np.isnan(f12[flank_cr_mix, :16, 7]))
+    np.testing.assert_array_equal(np.isnan(f12), np.isnan(f24))
+    np.testing.assert_allclose(f12, f24, rtol=2e-3, atol=0.5, equal_nan=True)
+
+    # 2. Per-column fallback: unanchored tip col 7 is finite ONLY on QUALITY!=0 cadences
+    # (transiently saturated on clean cadences so col_ever_clean_fin[7]==False while
+    # col_ever_any_fin[7]==True), whereas cols != 7 have col_ever_clean_fin==True!
+    tip_only = np.zeros((ny, nx), dtype=bool)
+    tip_only[:20, :6] = True
+    tip_only[:20, 8:] = True
+    b_pcol = tpf_builder(
+        tmp_path / "mc_percol_unres",
+        col0_1based=210,
+        row0_1based=1989,
+        nx=nx,
+        ny=ny,
+        n_cadences=16,
+        bleed_in_smrow=True,
+        include_bleed=False,
+        flag_bad_cadence=False,
+        noise_sigma=0.6,
+        sky_dark_level=75.0,
+        seed=407,
+    )
+    with fits.open(b_pcol.tpf_path, mode="update", memmap=False) as hdul:
+        raw_p = hdul[1].data["RAW_CNTS"].copy()
+        # Make fin_count_2d[:16, 7] == 3 > 2 with sat_count_2d == 1 < 2 (raw_sat_2d False), while
+        # ±1-row & downstream LDE dilation in trans_c masks cads 0..2 on col 7 to NaN
+        # (col_ever_clean_fin[7] == False) and QUALITY==32 cad 15 stays finite & unanchored!
+        raw_p[:, tip_only] = -1
+        raw_p[:, 16:, 7] = -1
+        raw_p[0, 0:16:2, 7] = 15_000_000
+        raw_p[1, 1:16:2, 7] = 15_000_000
+        raw_p[2, :16, 6] = 15_000_000
+        raw_p[3:15, :16, 7] = -1
+        raw_p[15, :20, 6] = -1
+        hdul[1].data["RAW_CNTS"] = raw_p
+        hdul[1].data["QUALITY"][15] = 32
+        hdul.flush()
+
+    sm_pcol = next(b_pcol.ddir.glob("*-smrow-*-s_col.fits"))
+    with fits.open(sm_pcol, mode="update", memmap=False) as sh:
+        sh[1].data["SMROW_RAW"][:, :, sm_c0 + 7] = 15_000_000
+        sh.flush()
+
+    cal_p8 = recalibrate_tpf(
+        b_pcol.tpf_path,
+        ddir=b_pcol.ddir,
+        cache_dir=tmp_path / "c_pcol8",
+        smear="alternate",
+        chunk_rows=8,
+        offline=True,
+    )
+    cal_p16 = recalibrate_tpf(
+        b_pcol.tpf_path,
+        ddir=b_pcol.ddir,
+        cache_dir=tmp_path / "c_pcol16",
+        smear="alternate",
+        chunk_rows=16,
+        offline=True,
+    )
+    pq_p8 = read_pixel_quality(cal_p8)
+    pq_p16 = read_pixel_quality(cal_p16)
+    assert np.all((pq_p8[:, 7] & int(PixelQuality.SMEAR_UNRESOLVED)) != 0)
+    np.testing.assert_array_equal(pq_p8, pq_p16)
+
+    # 3. 5-chunk RB1 duty-cycle gate (n_cad=40, chunk_rows=8) & M4 2-cadence / glare-bridged blips:
+    # (a) 1 bad chunk out of 5 (20% unresolved <= 20%) keeps SMEAR_UNRESOLVED==False and blanks
+    # only Chunk 4; (b) 4 bad chunks out of 5 (80% unresolved > 20%) stamps SMEAR_UNRESOLVED==True!
+    for label_rb1, bad_slice, expect_unres in (
+        ("1of5_bad_20pct", slice(32, 40), False),
+        ("4of5_bad_80pct", slice(8, 40), True),
+    ):
+        b_5ch = tpf_builder(
+            tmp_path / f"mc_5ch_{label_rb1}",
+            col0_1based=210,
+            row0_1based=1989,
+            nx=nx,
+            ny=ny,
+            n_cadences=40,
+            bleed_in_smrow=True,
+            include_bleed=False,
+            flag_bad_cadence=False,
+            noise_sigma=0.6,
+            sky_dark_level=75.0,
+            seed=508,
+        )
+        with fits.open(b_5ch.tpf_path, mode="update", memmap=False) as hdul:
+            raw_5 = hdul[1].data["RAW_CNTS"].copy()
+            raw_5[:, 16:, 7] = 15_000_000
+            raw_5[:, tip_only] = -1
+            # Remove col 6 tip anchor on bad_slice chunks so col 7 is unanchored in those chunks
+            raw_5[bad_slice, :20, 6] = -1
+            hdul[1].data["RAW_CNTS"] = raw_5
+            hdul.flush()
+
+        sm_5 = next(b_5ch.ddir.glob("*-smrow-*-s_col.fits"))
+        with fits.open(sm_5, mode="update", memmap=False) as sh:
+            sh[1].data["SMROW_RAW"][:, :, sm_c0 + 7] = 15_000_000
+            sh.flush()
+
+        cal_5 = recalibrate_tpf(
+            b_5ch.tpf_path,
+            ddir=b_5ch.ddir,
+            cache_dir=tmp_path / f"c_5ch_{label_rb1}",
+            smear="alternate",
+            chunk_rows=8,
+            offline=True,
+        )
+        pq_5 = read_pixel_quality(cal_5)
+        got_unres_7 = bool(np.all((pq_5[:, 7] & int(PixelQuality.SMEAR_UNRESOLVED)) != 0))
+        assert got_unres_7 is expect_unres
+        f5 = cal_5.hdu[1].data["FLUX"]
+        if not expect_unres:
+            # 1/5 bad chunk (32..39) blanked on col 7; clean chunks (0..31) finite!
+            assert np.all(np.isnan(f5[32:40, :14, 7]))
+            assert np.all(np.isfinite(f5[:32, :14, 7]))
+        else:
+            # 4/5 bad chunks: SMEAR_UNRESOLVED==True spatially, best-effort visual tip FLUX finite!
+            assert np.all(np.isfinite(f5[:, :12, 7]))
+
+

@@ -1318,57 +1318,60 @@ def _estimate_alternate_smear_stamp(
         ).copy()
         w_sources: np.ndarray | None = None
 
-        for _step in range(nx):
-            if not pending_cols:
-                break
-            anch_fin_curr = _majority_finite_mask_2d(
-                u_anchor_all, active_good, maj_good_thresh, any_finite_2d
-            )
-            base_curr = (~sat_bleed_2d) & (~source_mask_2d) & anch_fin_curr
-            anchor_ok_curr = (anch_cols_curr & (~strap_col_mask))[None, :] & base_curr
-            if not np.any(anchor_ok_curr) and np.any(anch_cols_curr):
-                anchor_ok_curr = anch_cols_curr[None, :] & base_curr
+        for maj_step_thr in (maj_good_thresh, 1):
+            for _step in range(nx):
+                if not pending_cols:
+                    break
+                anch_fin_curr = _majority_finite_mask_2d(
+                    u_anchor_all, active_good, maj_step_thr, any_finite_2d
+                )
+                base_curr = (~sat_bleed_2d) & (~source_mask_2d) & anch_fin_curr
+                anchor_ok_curr = (anch_cols_curr & (~strap_col_mask))[None, :] & base_curr
+                if not np.any(anchor_ok_curr) and np.any(anch_cols_curr):
+                    anchor_ok_curr = anch_cols_curr[None, :] & base_curr
 
-            solved_step, deferred_step, w_sources = _bridge_bleed_columns(
-                resolvable_cols=pending_cols,
-                sci_pre_smear=sci_pre_smear,
-                sci_sigma_pre=sci_sigma_pre,
-                safe_flat=safe_flat,
-                u_anchor_all=u_anchor_all,
-                anchor_pixel_ok=anchor_ok_curr,
-                anchor_col_cand=anchor_col_cand,
-                clean_rows_2d=clean_rows_2d,
-                source_var=source_var,
-                shared_off_var=shared_off_var,
-                s_shared=s_shared,
-                w_sources=w_sources,
-                off_target_smear=off_target_smear,
-                off_target_smear_err=off_target_smear_err,
-                unres_smear_scale=unres_smear_scale,
-                m_hat=m_hat,
-                m_err=m_err,
-                unresolved_col_mask=unresolved_col_mask,
-                use_good=use_good,
-                active_good=active_good,
-                maj_good_thresh=maj_good_thresh,
-                cfg=cfg,
-                precomputed_wing_excess=precomputed_wing_excess,
-                allow_defer=True,
-            )
-            if not deferred_step:
-                pending_cols = []
+                solved_step, deferred_step, w_sources = _bridge_bleed_columns(
+                    resolvable_cols=pending_cols,
+                    sci_pre_smear=sci_pre_smear,
+                    sci_sigma_pre=sci_sigma_pre,
+                    safe_flat=safe_flat,
+                    u_anchor_all=u_anchor_all,
+                    anchor_pixel_ok=anchor_ok_curr,
+                    anchor_col_cand=anchor_col_cand,
+                    clean_rows_2d=clean_rows_2d,
+                    source_var=source_var,
+                    shared_off_var=shared_off_var,
+                    s_shared=s_shared,
+                    w_sources=w_sources,
+                    off_target_smear=off_target_smear,
+                    off_target_smear_err=off_target_smear_err,
+                    unres_smear_scale=unres_smear_scale,
+                    m_hat=m_hat,
+                    m_err=m_err,
+                    unresolved_col_mask=unresolved_col_mask,
+                    use_good=use_good,
+                    active_good=active_good,
+                    maj_good_thresh=maj_step_thr,
+                    cfg=cfg,
+                    precomputed_wing_excess=precomputed_wing_excess,
+                    allow_defer=True,
+                )
+                if not deferred_step:
+                    pending_cols = []
+                    break
+                if not solved_step:
+                    break
+                u_anchor_all[:, :, solved_step] = (
+                    sci_pre_smear[:, :, solved_step] - m_hat[:, None, solved_step]
+                ) / safe_flat[None, :, solved_step]
+                anch_cols_curr[solved_step] = True
+                pending_cols = deferred_step
+            if not pending_cols or maj_good_thresh <= 1:
                 break
-            if not solved_step:
-                break
-            u_anchor_all[:, :, solved_step] = (
-                sci_pre_smear[:, :, solved_step] - m_hat[:, None, solved_step]
-            ) / safe_flat[None, :, solved_step]
-            anch_cols_curr[solved_step] = True
-            pending_cols = deferred_step
 
         if pending_cols:
             anch_fin_fin = _majority_finite_mask_2d(
-                u_anchor_all, active_good, maj_good_thresh, any_finite_2d
+                u_anchor_all, active_good, 1, any_finite_2d
             )
             base_fin = (~sat_bleed_2d) & (~source_mask_2d) & anch_fin_fin
             anchor_ok_fin = (anch_cols_curr & (~strap_col_mask))[None, :] & base_fin
@@ -1395,7 +1398,7 @@ def _estimate_alternate_smear_stamp(
                 unresolved_col_mask=unresolved_col_mask,
                 use_good=use_good,
                 active_good=active_good,
-                maj_good_thresh=maj_good_thresh,
+                maj_good_thresh=1,
                 cfg=cfg,
                 precomputed_wing_excess=precomputed_wing_excess,
                 allow_defer=False,
