@@ -984,15 +984,18 @@ def _bridge_bleed_columns(
             clean_sub[:, idx_b] = False
             if allow_defer:
                 deferred_cols.append(c)
-            elif off_target_smear is not None:
-                m_hat[:, c] = off_target_smear
-                base_off = (
-                    np.where(np.isfinite(off_target_smear_err), off_target_smear_err, 0.0)
-                    if off_target_smear_err is not None
-                    else np.zeros(n_t, dtype=np.float64)
-                )
-                m_err[:, c] = np.hypot(base_off, unres_smear_scale)
             else:
+                if off_target_smear is not None:
+                    m_hat[:, c] = off_target_smear
+                    base_off = (
+                        np.where(np.isfinite(off_target_smear_err), off_target_smear_err, 0.0)
+                        if off_target_smear_err is not None
+                        else np.zeros(n_t, dtype=np.float64)
+                    )
+                    finite_cad_c = np.any(np.isfinite(sci_pre_smear[:, :, c]), axis=1)
+                    m_err[:, c] = np.where(
+                        finite_cad_c, np.hypot(base_off, unres_smear_scale), np.nan
+                    )
                 unresolved_col_mask[c] = True
             continue
 

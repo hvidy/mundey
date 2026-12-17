@@ -171,7 +171,7 @@ def test_sub20_percent_4col_stellar_smrow_bloom_and_transient_unbridged_smrow_sa
     tpf_builder,
     tmp_path: Path,
 ) -> None:
-    """8% 4-col upper-register smrow bloom bridges cleanly; 1-cadence unbridged smrow sat NaNs."""
+    """16% (<20%) 4-col upper-register smrow bloom bridges; <15% unbridged smrow sat NaNs."""
     n_cad = 100
     ny, nx = 44, 15
     col0_1based = 210
@@ -189,17 +189,17 @@ def test_sub20_percent_4col_stellar_smrow_bloom_and_transient_unbridged_smrow_sa
         sky_dark_level=75.0,
         seed=77,
     )
-    bloom_cads = np.array([10, 11, 12, 13, 50, 51, 52, 53], dtype=int)  # 8% < 20%
-    trans_sm_cad = 25
+    bloom_cads = np.r_[8:16, 48:56]  # 16% (>= 15% duty floor, < 20%)
+    trans_sm_cads = np.array([25, 26, 75], dtype=int)  # 3% (>= 2 cadences, < 15% -> transient!)
     trans_sm_col = 2  # Unbridged outer halo column
 
     sm_c0 = col0_1based - 1 - 44
     sm_path = next(bundle.ddir.glob("*-smrow-*-s_col.fits"))
     with fits.open(sm_path, mode="update", memmap=False) as sh:
-        # 4-column upper-register stellar bleed on 8% of cadences (clean off-target smrow)
+        # 4-column upper-register stellar bleed on 16% of cadences (clean off-target smrow)
         sh[1].data["SMROW_RAW"][bloom_cads, :, sm_c0 + 6 : sm_c0 + 10] = 15_000_000
-        # 1-cadence isolated collateral smear saturation on unbridged col 2
-        sh[1].data["SMROW_RAW"][trans_sm_cad, :, sm_c0 + trans_sm_col] = 15_000_000
+        # 3-cadence (< 15% duty) collateral smear saturation on unbridged col 2
+        sh[1].data["SMROW_RAW"][trans_sm_cads, :, sm_c0 + trans_sm_col] = 15_000_000
         sh.flush()
 
     cache_dir = tmp_path / "cache_smbloom"
@@ -224,18 +224,21 @@ def test_sub20_percent_4col_stellar_smrow_bloom_and_transient_unbridged_smrow_sa
 
     truth = bundle.true_star_cube + bundle.true_sky_cube
     sat_2d = (pq & int(PixelQuality.SAT_BLEED)) != 0
+    non_trans_cads = np.setdiff1d(np.arange(n_cad), trans_sm_cads)
     for cal_i in (cal_cold, cal_warm):
         flux_i = cal_i.hdu[1].data["FLUX"]
         ferr_i = cal_i.hdu[1].data["FLUX_ERR"]
         serr_i = read_smear_err(cal_i, apply_quality_mask=False)
         assert serr_i is not None
-        # Unbridged col 2 is NaN on trans_sm_cad across FLUX, FLUX_ERR, and SMEAR_ERR
-        assert np.all(np.isnan(flux_i[trans_sm_cad, :, trans_sm_col]))
-        assert np.all(np.isnan(ferr_i[trans_sm_cad, :, trans_sm_col]))
-        assert np.isnan(serr_i[trans_sm_cad, trans_sm_col])
-        # Adjacent columns remain finite on trans_sm_cad
-        assert np.all(np.isfinite(flux_i[trans_sm_cad, :, trans_sm_col + 1]))
-        assert np.all(np.isfinite(flux_i[trans_sm_cad, :, 6:10]))
+        # Unbridged col 2 is NaN on trans_sm_cads across FLUX, FLUX_ERR, and SMEAR_ERR,
+        # and remains finite on all other 97 cadences (not promoted to permanent smrow sat)
+        assert np.all(np.isnan(flux_i[trans_sm_cads, :, trans_sm_col]))
+        assert np.all(np.isnan(ferr_i[trans_sm_cads, :, trans_sm_col]))
+        assert np.all(np.isnan(serr_i[trans_sm_cads, trans_sm_col]))
+        assert np.all(np.isfinite(flux_i[non_trans_cads, :, trans_sm_col]))
+        # Adjacent columns remain finite on trans_sm_cads
+        assert np.all(np.isfinite(flux_i[trans_sm_cads, :, trans_sm_col + 1]))
+        assert np.all(np.isfinite(flux_i[trans_sm_cads, :, 6:10]))
 
         # All 4 smrow-blooming columns (6..9) are bridged cleanly on bloom_cads (no trenches)
         for c_b in (6, 8, 9):
@@ -646,3 +649,391 @@ def test_all_bloomed_with_unallocated_column_boundary_nans_and_contracts(
     cont_sha = hashlib.sha256((pkg_dir / "_contract.py").read_bytes()).hexdigest()
     assert prec_sha == _PRECISION_SHA256
     assert cont_sha == _CONTRACT_SHA256
+
+
+def test_sweeping_partial_height_diagonal_glare_ramps_and_sirius_s06(
+    tpf_builder,
+    tmp_path: Path,
+) -> None:
+    """<75%-height sweeping perigee-glare ramps NaN-mask frames & preserve epq_live >> 0."""
+    # Part 1: Antares/Altair/Fomalhaut 100-cadence geometry where smrow stays unsaturated
+    # while <75%-height diagonal glare sweeps every stamp pixel >= 3 times (3%..12% duty).
+    n_cad, ny, nx = 100, 64, 11
+    bundle = tpf_builder(
+        tmp_path / "antares_partial_glare",
+        col0_1based=210,
+        row0_1based=100,  # far below smrow (row 2059), smrow stays completely unsaturated!
+        nx=nx,
+        ny=ny,
+        n_cadences=n_cad,
+        bleed_in_smrow=False,
+        include_bleed=True,
+        flag_bad_cadence=False,
+        noise_sigma=1.0,
+        sky_dark_level=80.0,
+        seed=91,
+    )
+    bleed_rows = np.flatnonzero(bundle.bleed_mask[:, 5])
+    tip_row = int(bleed_rows[0]) - 1
+    assert tip_row >= 3
+
+    # 12 partial-height (<75% height) glare ramp cadences:
+    # - 2 left-diagonal (<55% height, cols 0..3)
+    # - 2 right-diagonal (<55% height, cols 7..10)
+    # - 3 bottom-60% full-width partial sheets (rows 0..37)
+    # - 3 top-60% full-width partial sheets (rows 26..63) -> 100% of pixels hit >= 3 times!
+    # - 2 opposite-boundary 12.5%-height horizontal bands (rows 0..7 across cols 0 & 10)
+    left_diag = np.array([10, 60], dtype=int)
+    bot_sheet = np.array([11, 12, 61], dtype=int)
+    top_sheet = np.array([13, 14, 62], dtype=int)
+    right_diag = np.array([15, 63], dtype=int)
+    opp_edge = np.array([16, 64], dtype=int)
+    glare_cads = np.sort(
+        np.concatenate([left_diag, bot_sheet, top_sheet, right_diag, opp_edge])
+    )
+    # Persistent >=5% core-connected tip excursion (5/88 = 5.7% >= 5% -> retained in SAT_BLEED)
+    pers_tip_cads = np.arange(30, 35, dtype=int)
+    # Sub-5% sweeping core-adjacent pixel (3/88 = 3.4% < 5%, >= 2 -> NOT flooded into SAT_BLEED!)
+    sub5_adj_cads = np.array([40, 41, 80], dtype=int)
+    sub5_row, sub5_col = int(bleed_rows[len(bleed_rows) // 2]), 4  # laterally adjacent to col 5
+
+    with fits.open(bundle.tpf_path, mode="update", memmap=False) as hdul:
+        raw = hdul[1].data["RAW_CNTS"].copy()
+        for c in range(4):
+            raw[left_diag, : 36 - 5 * c, c] = 15_000_000
+            raw[right_diag, ny - (36 - 5 * c) :, nx - 1 - c] = 15_000_000
+        raw[bot_sheet, :38, :] = 15_000_000  # 59% < 75%
+        raw[top_sheet, 26:, :] = 15_000_000  # 59% < 75%
+        raw[opp_edge, :8, 0] = 15_000_000    # 12.5% >= min(6, ceil(0.10*64))=6 on both edges
+        raw[opp_edge, :8, nx - 1] = 15_000_000
+        raw[pers_tip_cads, tip_row, 5] = 15_000_000
+        raw[sub5_adj_cads, sub5_row, sub5_col] = 15_000_000
+        hdul[1].data["RAW_CNTS"] = raw
+        hdul.flush()
+
+    cal_std_ch = recalibrate_tpf(
+        bundle.tpf_path,
+        ddir=bundle.ddir,
+        cache_dir=tmp_path / "c_std_ch",
+        smear="standard",
+        chunk_rows=23,
+        offline=True,
+    )
+    cache_alt = tmp_path / "c_alt"
+    cal_alt_cold = recalibrate_tpf(
+        bundle.tpf_path,
+        ddir=bundle.ddir,
+        cache_dir=cache_alt,
+        smear="alternate",
+        chunk_rows=23,
+        offline=True,
+    )
+    cal_alt_warm = recalibrate_tpf(
+        bundle.tpf_path,
+        ddir=bundle.ddir,
+        cache_dir=cache_alt,
+        smear="alternate",
+        chunk_rows=19,
+        offline=True,
+    )
+
+    expected_core = bundle.bleed_mask.copy()
+    expected_core[tip_row, 5] = True
+    expected_sat = _dilate_vertical_bool(expected_core, radius=1)
+    expected_sat[:, 6] |= expected_core[:, 5]
+
+    clean_cads = np.setdiff1d(np.arange(n_cad), np.concatenate([glare_cads, sub5_adj_cads]))
+    for cal_i in (cal_std_ch, cal_alt_cold, cal_alt_warm):
+        pq_i = read_pixel_quality(cal_i)
+        got_sat_i = (pq_i & int(PixelQuality.SAT_BLEED)) != 0
+        np.testing.assert_array_equal(got_sat_i, expected_sat)
+        # Sub-5% core-adjacent pixel (sub5_row, 4) was NOT flooded into permanent SAT_BLEED!
+        assert not got_sat_i[sub5_row, sub5_col]
+        assert int(np.sum(pq_i == 0)) > 580
+
+        flux_i = cal_i.hdu[1].data["FLUX"]
+        ferr_i = cal_i.hdu[1].data["FLUX_ERR"]
+        serr_i = read_smear_err(cal_i, apply_quality_mask=False)
+        assert serr_i is not None
+        assert np.all(np.isnan(flux_i[glare_cads]))
+        assert np.all(np.isnan(ferr_i[glare_cads]))
+        assert np.all(np.isnan(serr_i[glare_cads]))
+        assert np.all(np.isfinite(flux_i[clean_cads]))
+        assert np.all(np.isfinite(serr_i[clean_cads]))
+        # Sub-5% transient saturation on (sub5_row, 4) is masked per-cadence on sub5_adj_cads
+        assert np.all(np.isnan(flux_i[sub5_adj_cads, sub5_row - 1 : sub5_row + 2, sub5_col]))
+        assert np.all(np.isfinite(flux_i[sub5_adj_cads, 0, 0]))
+
+    # Verify desmear_calibrated_cutout handles the same partial-height glare ramps consistently
+    with fits.open(bundle.tpf_path) as src:
+        h0, h1, h2 = src[0].copy(), src[1].copy(), src[2].copy()
+        syn_flux = (bundle.true_star_cube + bundle.true_sky_cube).astype(np.float32)
+        syn_flux[:, bundle.bleed_mask] = np.float32(2.5e5)
+        syn_flux[bot_sheet, :38, :] = np.float32(2.5e5)
+        syn_flux[top_sheet, 26:, :] = np.float32(2.5e5)
+        syn_flux[left_diag, :34, :4] = np.float32(2.5e5)
+        h1.data["FLUX"] = syn_flux
+        cut_tpf = lk.TessTargetPixelFile(fits.HDUList([h0, h1, h2]))
+    desm_cut = desmear_calibrated_cutout(cut_tpf)
+    assert int(np.sum(read_pixel_quality(desm_cut) == 0)) > 580
+    cut_glare = np.concatenate([bot_sheet, top_sheet, left_diag])
+    assert np.all(np.isnan(desm_cut.hdu[1].data["FLUX"][cut_glare]))
+    assert np.all(np.isnan(read_smear_err(desm_cut, apply_quality_mask=False)[cut_glare]))
+
+    # Part 2: Pollux-like T-shaped sparse aperture with partial-height glare entering the shaft
+    ny_t, nx_t = 60, 21
+    t_corner = np.zeros((ny_t, nx_t), dtype=bool)
+    t_corner[:22, :6] = True
+    t_corner[37:, :6] = True
+    t_corner[:22, 15:] = True
+    t_corner[37:, 15:] = True
+    b_t = tpf_builder(
+        tmp_path / "pollux_shaft_glare",
+        col0_1based=210,
+        row0_1based=1989,
+        nx=nx_t,
+        ny=ny_t,
+        n_cadences=24,
+        bleed_in_smrow=True,
+        include_bleed=False,
+        flag_bad_cadence=False,
+        noise_sigma=1.0,
+        sky_dark_level=70.0,
+        seed=202,
+    )
+    with fits.open(b_t.tpf_path, mode="update", memmap=False) as hdul:
+        raw_t = hdul[1].data["RAW_CNTS"].copy()
+        raw_t[:, 15:46, 10] = 15_000_000
+        # 18-row partial glare entering top of T-shaft (cols 6..9) where wing cols 0..5 are -1!
+        raw_t[[5, 6], 42:, 6:10] = 15_000_000
+        raw_t[:, t_corner] = -1
+        hdul[1].data["RAW_CNTS"] = raw_t
+        hdul.flush()
+    cal_t = recalibrate_tpf(
+        b_t.tpf_path,
+        ddir=b_t.ddir,
+        cache_dir=tmp_path / "c_t_glare",
+        smear="alternate",
+        offline=True,
+    )
+    assert np.all(np.isnan(cal_t.hdu[1].data["FLUX"][[5, 6]]))
+    assert np.all(np.isnan(read_smear_err(cal_t, apply_quality_mask=False)[[5, 6]]))
+    assert int(np.sum((read_pixel_quality(cal_t) == 0) & (~t_corner))) > 500
+
+    # Part 3: Bundled Sirius S06 RAW_CNTS slice with 6/32 60%-height sweeping glare cadences
+    nb_dir = Path(__file__).resolve().parent.parent / "notebooks"
+    sirius_tpf = nb_dir / "tess2018349182459-s0006-0000000322899250-0126-s_tp.fits"
+    sirius_sub = lk.read(str(sirius_tpf))[:32]
+    sirius_sub.path = str(sirius_tpf)
+    raw_s = sirius_sub.hdu[1].data["RAW_CNTS"].copy()
+    ny_s = raw_s.shape[1]
+    bot60 = int(round(0.60 * ny_s))
+    top60 = ny_s - bot60
+    s_bot = np.array([4, 5, 6], dtype=int)
+    s_top = np.array([20, 21, 22], dtype=int)
+    raw_s[s_bot, :bot60, :] = 15_000_000
+    raw_s[s_top, top60:, :] = 15_000_000
+    sirius_sub.hdu[1].data["RAW_CNTS"] = raw_s
+
+    cal_sir = recalibrate_tpf(
+        sirius_sub,
+        ddir=nb_dir,
+        cache_dir=tmp_path / "c_sirius_glare",
+        smear="automatic",
+        offline=True,
+    )
+    pq_sir = read_pixel_quality(cal_sir)
+    assert int(np.sum(pq_sir == 0)) > 9000
+    assert not np.any((pq_sir & int(PixelQuality.SMEAR_UNRESOLVED)) != 0)
+    sir_glare = np.concatenate([s_bot, s_top])
+    assert np.all(np.isnan(cal_sir.hdu[1].data["FLUX"][sir_glare]))
+    assert np.all(np.isnan(read_smear_err(cal_sir, apply_quality_mask=False)[sir_glare]))
+
+
+def test_unanchored_bleed_column_with_off_target_smear_flags_smear_unresolved(
+    tpf_builder,
+    tmp_path: Path,
+) -> None:
+    """Unanchored bleed column with off_target_smear populates m_hat AND sets SMEAR_UNRESOLVED."""
+    ny, nx = 60, 15
+    # T-shaped aperture where ONLY central bleed column 7 extends into bottom tip rows 0..14;
+    # all other columns 0..6 and 8..14 have RAW_CNTS == -1 on rows 0..19, while col 7 is
+    # saturated across rows 16..59 -> col 7 has 12 clean rows (0..11) with ZERO flank anchors!
+    unalloc = np.zeros((ny, nx), dtype=bool)
+    unalloc[:20, :7] = True
+    unalloc[:20, 8:] = True
+
+    bundle = tpf_builder(
+        tmp_path / "almach_unanchored",
+        col0_1based=210,
+        row0_1based=1989,
+        nx=nx,
+        ny=ny,
+        n_cadences=16,
+        bleed_in_smrow=True,
+        include_bleed=False,
+        flag_bad_cadence=False,
+        noise_sigma=1.0,
+        sky_dark_level=80.0,
+        seed=85,
+    )
+    with fits.open(bundle.tpf_path, mode="update", memmap=False) as hdul:
+        raw = hdul[1].data["RAW_CNTS"].copy()
+        raw[:, 16:, 7] = 15_000_000
+        raw[:, unalloc] = -1
+        hdul[1].data["RAW_CNTS"] = raw
+        hdul.flush()
+
+    sm_path = next(bundle.ddir.glob("*-smrow-*-s_col.fits"))
+    sm_c0 = 210 - 1 - 44
+    with fits.open(sm_path, mode="update", memmap=False) as sh:
+        sh[1].data["SMROW_RAW"][:, :, sm_c0 + 6 : sm_c0 + 9] = 15_000_000
+        sh.flush()
+
+    cache_dir = tmp_path / "c_almach"
+    cal_cold = recalibrate_tpf(
+        bundle.tpf_path,
+        ddir=bundle.ddir,
+        cache_dir=cache_dir,
+        smear="alternate",
+        offline=True,
+    )
+    cal_warm = recalibrate_tpf(
+        bundle.tpf_path,
+        ddir=bundle.ddir,
+        cache_dir=cache_dir,
+        smear="alternate",
+        offline=True,
+    )
+
+    for cal_i in (cal_cold, cal_warm):
+        pq = read_pixel_quality(cal_i)
+        unres = (pq & int(PixelQuality.SMEAR_UNRESOLVED)) != 0
+        # Unanchored col 7 MUST carry PixelQuality.SMEAR_UNRESOLVED, while cols 6 & 8 resolve!
+        assert np.all(unres[:, 7])
+        assert not np.any(unres[:, :7])
+        assert not np.any(unres[:, 8:])
+
+        # Best-effort visual FLUX on unbleached tip rows 0..10 of col 7 remains finite & desmeared
+        flux_tip = cal_i.hdu[1].data["FLUX"][:, :10, 7]
+        truth_tip = (bundle.true_star_cube + bundle.true_sky_cube)[:, :10, 7]
+        assert np.all(np.isfinite(flux_tip))
+        assert float(np.median(np.abs(flux_tip - truth_tip))) < 15.0
+
+        serr = read_smear_err(cal_i, apply_quality_mask=False)
+        assert serr is not None
+        assert float(np.median(serr[:, 7])) > 500.0
+        assert float(np.median(serr[:, 6])) < 5.0
+
+
+def test_alt_blf_smearver_v2_rejects_stale_cache_and_preserves_standard_blf(
+    tpf_builder,
+    tmp_path: Path,
+) -> None:
+    """Stale -alt- BLF without SMEARVER>=2 is ignored & overwritten; SMEARVER==2 hits cache."""
+    bundle = tpf_builder(
+        tmp_path / "smearver_src",
+        col0_1based=210,
+        row0_1based=1993,
+        nx=10,
+        ny=56,
+        n_cadences=12,
+        bleed_in_smrow=True,
+        include_bleed=True,
+        flag_bad_cadence=False,
+        noise_sigma=0.5,
+        sky_dark_level=90.0,
+        seed=2022,
+    )
+    cache_dir = tmp_path / "cache_ver"
+    recalibrate_tpf(
+        bundle.tpf_path,
+        ddir=bundle.ddir,
+        cache_dir=cache_dir,
+        smear="standard",
+        offline=True,
+    )
+    cal_ref = recalibrate_tpf(
+        bundle.tpf_path,
+        ddir=bundle.ddir,
+        cache_dir=cache_dir,
+        smear="alternate",
+        offline=True,
+    )
+
+    alt_blf = next((cache_dir / "s0020").glob("*-alt-s_col-blf.fits"))
+    std_blf = next(
+        p for p in (cache_dir / "s0020").glob("*-smrow-*-blf.fits") if "-alt-" not in p.name
+    )
+    with fits.open(alt_blf) as ah:
+        assert int(ah[1].header["SMEARVER"]) == 2
+    with fits.open(std_blf) as sh:
+        assert "SMEARVER" not in sh[1].header
+
+    # 1. Downgrade -alt- cache to pre-v2 (delete SMEARVER & poison SMEAR + ALT_UNRES); even a
+    # sub-slice [0:8] (n_new=8 < 12 cached rows) must reject AND overwrite the stale pre-v2 BLF!
+    with fits.open(alt_blf, mode="update", memmap=False) as ah:
+        del ah[1].header["SMEARVER"]
+        ah[1].data["SMEAR"][:] = 99_999.0
+        ah["ALT_UNRES"].data[:] = 1
+        ah.flush()
+
+    tpf_slice = lk.read(bundle.tpf_path)[:8]
+    tpf_slice.path = str(bundle.tpf_path)
+    cal_rebuilt_slice = recalibrate_tpf(
+        tpf_slice,
+        ddir=bundle.ddir,
+        cache_dir=cache_dir,
+        smear="alternate",
+        offline=True,
+    )
+    assert not np.any(
+        (read_pixel_quality(cal_rebuilt_slice) & int(PixelQuality.SMEAR_UNRESOLVED)) != 0
+    )
+    np.testing.assert_allclose(
+        cal_rebuilt_slice.flux.value, cal_ref.flux.value[:8], rtol=1e-3, atol=0.5
+    )
+    with fits.open(alt_blf) as ah:
+        assert int(ah[1].header["SMEARVER"]) == 2
+        assert len(ah[1].data["CADENCENO"]) == 8
+
+    # Also check SMEARVER == 1 is rejected and rebuilt on full 12-cadence TPF
+    with fits.open(alt_blf, mode="update", memmap=False) as ah:
+        ah[1].header["SMEARVER"] = 1
+        ah[1].data["SMEAR"][:] = 88_888.0
+        ah.flush()
+
+    cal_rebuilt_full = recalibrate_tpf(
+        bundle.tpf_path,
+        ddir=bundle.ddir,
+        cache_dir=cache_dir,
+        smear="alternate",
+        offline=True,
+    )
+    np.testing.assert_allclose(cal_rebuilt_full.flux.value, cal_ref.flux.value, rtol=1e-5)
+    with fits.open(alt_blf) as ah:
+        assert int(ah[1].header["SMEARVER"]) == 2
+        assert len(ah[1].data["CADENCENO"]) == 12
+
+    # 2. Remove raw _col.fits so ONLY -blf.fits caches remain: both standard BLF (no SMEARVER)
+    # and SMEARVER==2 -alt- BLF must hit cleanly offline!
+    for raw_col in bundle.ddir.glob("*-s_col.fits"):
+        raw_col.unlink()
+
+    cal_std_warm = recalibrate_tpf(
+        bundle.tpf_path,
+        ddir=bundle.ddir,
+        cache_dir=cache_dir,
+        smear="standard",
+        offline=True,
+    )
+    assert np.all(np.isfinite(cal_std_warm.flux.value))
+
+    cal_alt_warm = recalibrate_tpf(
+        bundle.tpf_path,
+        ddir=bundle.ddir,
+        cache_dir=cache_dir,
+        smear="alternate",
+        offline=True,
+    )
+    np.testing.assert_allclose(cal_alt_warm.flux.value, cal_ref.flux.value, rtol=1e-5)
