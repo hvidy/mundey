@@ -68,6 +68,7 @@ from .smear import (
     _dilate_vertical_bool,
     _estimate_alternate_smear_stamp,
     _eval_bloom_from_stats,
+    _populate_unresolved_smear_fallback,
     _select_bucket,
     _solve_huber_smear_location,  # noqa: F401
     _unit_normal_median_variance,
@@ -2240,61 +2241,99 @@ def _detect_collat_glare_and_sat_512(
 
 @dataclass(frozen=True)
 class _ColPerimeterCounts:
-    """Compact ``O(N_t * N_x)`` per-column finite, saturated, and 2D lateral-perimeter counts."""
+    """Compact ``O(N_t * N_x)`` per-column finite, saturated, and 2D exterior-perimeter counts."""
 
     n_fin: np.ndarray
     n_sat: np.ndarray
     left_bdy_fin: np.ndarray
     left_bdy_sat: np.ndarray
+    left_inward_sat: np.ndarray
     right_bdy_fin: np.ndarray
     right_bdy_sat: np.ndarray
+    right_inward_sat: np.ndarray
+    bot_bdy_sat: np.ndarray
+    top_bdy_sat: np.ndarray
 
 
 def _col_perimeter_counts(
     fin_3d: np.ndarray, sat_fin_3d: np.ndarray
 ) -> _ColPerimeterCounts:
-    """Compute compact ``(m, nx)`` total and true-2D lateral-perimeter finite/saturated counts."""
+    """Compute compact ``(m, nx)`` total and true-2D exterior-perimeter finite/saturated counts."""
     m, ny, nx = fin_3d.shape
     dtype = np.int16 if ny <= 30000 else np.int32
     n_fin = np.sum(fin_3d, axis=1, dtype=np.int64).astype(dtype)
     n_sat = np.sum(sat_fin_3d, axis=1, dtype=np.int64).astype(dtype)
-    if nx == 0 or m == 0:
+    if nx == 0 or m == 0 or ny == 0:
         z = np.zeros((m, nx), dtype=dtype)
-        return _ColPerimeterCounts(n_fin, n_sat, z, z.copy(), z.copy(), z.copy())
+        zb = np.zeros((m, nx), dtype=bool)
+        return _ColPerimeterCounts(
+            n_fin,
+            n_sat,
+            z,
+            z.copy(),
+            z.copy(),
+            z.copy(),
+            z.copy(),
+            z.copy(),
+            zb,
+            zb.copy(),
+        )
 
     left_bdy_fin = np.empty((m, nx), dtype=dtype)
     left_bdy_sat = np.empty((m, nx), dtype=dtype)
+    left_inward_sat = np.zeros((m, nx), dtype=dtype)
     left_bdy_fin[:, 0] = n_fin[:, 0]
     left_bdy_sat[:, 0] = n_sat[:, 0]
     if nx > 1:
-        is_left_2d = ~fin_3d[:, :, :-1]
-        left_bdy_fin[:, 1:] = np.sum(fin_3d[:, :, 1:] & is_left_2d, axis=1, dtype=np.int64).astype(
-            dtype
-        )
-        left_bdy_sat[:, 1:] = np.sum(
-            sat_fin_3d[:, :, 1:] & is_left_2d, axis=1, dtype=np.int64
+        left_inward_sat[:, 0] = np.sum(
+            sat_fin_3d[:, :, 1] & fin_3d[:, :, 0], axis=1, dtype=np.int64
         ).astype(dtype)
+        left_mask = fin_3d[:, :, 1:] & (~fin_3d[:, :, :-1])
+        left_bdy_fin[:, 1:] = np.sum(left_mask, axis=1, dtype=np.int64).astype(dtype)
+        left_bdy_sat[:, 1:] = np.sum(
+            sat_fin_3d[:, :, 1:] & left_mask, axis=1, dtype=np.int64
+        ).astype(dtype)
+        if nx > 2:
+            left_inward_sat[:, 1:-1] = np.sum(
+                sat_fin_3d[:, :, 2:] & left_mask[:, :, :-1], axis=1, dtype=np.int64
+            ).astype(dtype)
 
     right_bdy_fin = np.empty((m, nx), dtype=dtype)
     right_bdy_sat = np.empty((m, nx), dtype=dtype)
+    right_inward_sat = np.zeros((m, nx), dtype=dtype)
     right_bdy_fin[:, -1] = n_fin[:, -1]
     right_bdy_sat[:, -1] = n_sat[:, -1]
     if nx > 1:
-        is_right_2d = ~fin_3d[:, :, 1:]
-        right_bdy_fin[:, :-1] = np.sum(
-            fin_3d[:, :, :-1] & is_right_2d, axis=1, dtype=np.int64
+        right_inward_sat[:, -1] = np.sum(
+            sat_fin_3d[:, :, -2] & fin_3d[:, :, -1], axis=1, dtype=np.int64
         ).astype(dtype)
+        right_mask = fin_3d[:, :, :-1] & (~fin_3d[:, :, 1:])
+        right_bdy_fin[:, :-1] = np.sum(right_mask, axis=1, dtype=np.int64).astype(dtype)
         right_bdy_sat[:, :-1] = np.sum(
-            sat_fin_3d[:, :, :-1] & is_right_2d, axis=1, dtype=np.int64
+            sat_fin_3d[:, :, :-1] & right_mask, axis=1, dtype=np.int64
         ).astype(dtype)
+        if nx > 2:
+            right_inward_sat[:, 1:-1] = np.sum(
+                sat_fin_3d[:, :, :-2] & right_mask[:, :, 1:], axis=1, dtype=np.int64
+            ).astype(dtype)
+
+    bot_bdy_sat = sat_fin_3d[:, 0, :].copy()
+    top_bdy_sat = sat_fin_3d[:, -1, :].copy()
+    if ny > 1:
+        bot_bdy_sat |= np.any(sat_fin_3d[:, 1:, :] & (~fin_3d[:, :-1, :]), axis=1)
+        top_bdy_sat |= np.any(sat_fin_3d[:, :-1, :] & (~fin_3d[:, 1:, :]), axis=1)
 
     return _ColPerimeterCounts(
         n_fin=n_fin,
         n_sat=n_sat,
         left_bdy_fin=left_bdy_fin,
         left_bdy_sat=left_bdy_sat,
+        left_inward_sat=left_inward_sat,
         right_bdy_fin=right_bdy_fin,
         right_bdy_sat=right_bdy_sat,
+        right_inward_sat=right_inward_sat,
+        bot_bdy_sat=bot_bdy_sat,
+        top_bdy_sat=top_bdy_sat,
     )
 
 
@@ -2351,8 +2390,12 @@ def _refine_wide_glare_cadences(
     n_sat = np.asarray(counts.n_sat, dtype=np.int64)
     l_fin = np.asarray(counts.left_bdy_fin, dtype=np.int64)
     l_sat = np.asarray(counts.left_bdy_sat, dtype=np.int64)
+    l_in_sat = np.asarray(counts.left_inward_sat, dtype=np.int64)
     r_fin = np.asarray(counts.right_bdy_fin, dtype=np.int64)
     r_sat = np.asarray(counts.right_bdy_sat, dtype=np.int64)
+    r_in_sat = np.asarray(counts.right_inward_sat, dtype=np.int64)
+    bot_sat = np.asarray(counts.bot_bdy_sat, dtype=bool)
+    top_sat = np.asarray(counts.top_bdy_sat, dtype=bool)
 
     n_tpf, nx = n_fin.shape
     col_act, col_sheet_sat = _col_act_and_sheet_sat_from_counts(n_fin, n_sat)
@@ -2374,7 +2417,11 @@ def _refine_wide_glare_cadences(
     max_col_fin = np.max(n_fin[pop_cand], axis=0)
     base_col = np.zeros(nx, dtype=np.int64)
     base_l_bdy = np.zeros(nx, dtype=np.int64)
+    base_l_in = np.zeros(nx, dtype=np.int64)
     base_r_bdy = np.zeros(nx, dtype=np.int64)
+    base_r_in = np.zeros(nx, dtype=np.int64)
+    base_bot_sat = np.zeros(nx, dtype=bool)
+    base_top_sat = np.zeros(nx, dtype=bool)
     for c in range(nx):
         if max_col_fin[c] <= 0:
             continue
@@ -2384,7 +2431,11 @@ def _refine_wide_glare_cadences(
         if np.any(c_ok):
             base_col[c] = int(np.min(n_sat[c_ok, c]))
             base_l_bdy[c] = int(np.min(l_sat[c_ok, c]))
+            base_l_in[c] = int(np.min(l_in_sat[c_ok, c]))
             base_r_bdy[c] = int(np.min(r_sat[c_ok, c]))
+            base_r_in[c] = int(np.min(r_in_sat[c_ok, c]))
+            base_bot_sat[c] = bool(np.all(bot_sat[c_ok, c]))
+            base_top_sat[c] = bool(np.all(top_sat[c_ok, c]))
 
     core_cols = (max_col_fin > 0) & (
         base_col >= np.maximum(1, np.ceil(0.50 * max_col_fin)).astype(np.int64)
@@ -2398,19 +2449,28 @@ def _refine_wide_glare_cadences(
             both_perim_sat = (base_l_bdy[c_left] >= b_thr[c_left]) and (
                 base_r_bdy[c_right] >= b_thr[c_right]
             )
-            non_unimodal = (base_l_bdy[c_left] >= base_col[int(act_cols_idx[1])]) or (
-                base_r_bdy[c_right] >= base_col[int(act_cols_idx[-2])]
+            all_act_sat = bool(np.all(base_col[act_cols_idx] >= b_thr[act_cols_idx]))
+            same_tb_perim = bool(
+                np.all(base_bot_sat[act_cols_idx]) or np.all(base_top_sat[act_cols_idx])
             )
-            if (
-                both_perim_sat
-                and non_unimodal
-                and int(np.sum(base_col[act_cols_idx] >= b_thr[act_cols_idx]))
-                >= max(3, (act_cols_idx.size + 1) // 2)
-            ):
+            min_edge = max(min(int(base_l_bdy[c_left]), int(base_r_bdy[c_right])), 1)
+            dome_cap = int(np.ceil(1.35 * min_edge))
+            n_act_c = act_cols_idx.size
+            if n_act_c <= 6:
+                shallow_dome = int(np.max(base_col[act_cols_idx])) <= dome_cap
+            else:
+                shallow_dome = int(np.sum(base_col[act_cols_idx] <= dome_cap)) >= max(
+                    n_act_c - 2, int(np.ceil(0.75 * n_act_c))
+                )
+            if both_perim_sat and all_act_sat and same_tb_perim and shallow_dome:
                 core_cols[:] = False
                 base_col[:] = 0
                 base_l_bdy[:] = 0
+                base_l_in[:] = 0
                 base_r_bdy[:] = 0
+                base_r_in[:] = 0
+                base_bot_sat[:] = False
+                base_top_sat[:] = False
 
     dil_core = core_cols.copy()
     dil_core[1:] |= core_cols[:-1]
@@ -2419,18 +2479,19 @@ def _refine_wide_glare_cadences(
     noncore_fin = np.maximum(n_fin - base_col[None, :], 0)
     excess_sat = np.maximum(n_sat - base_col[None, :], 0)
     excess_l_sat = np.maximum(l_sat - base_l_bdy[None, :], 0)
+    excess_l_in = np.maximum(l_in_sat - base_l_in[None, :], 0)
     excess_r_sat = np.maximum(r_sat - base_r_bdy[None, :], 0)
+    excess_r_in = np.maximum(r_in_sat - base_r_in[None, :], 0)
+    exc_bot = bot_sat & (~base_bot_sat)[None, :]
+    exc_top = top_sat & (~base_top_sat)[None, :]
     noncore_col = col_act & (~dil_core)[None, :]
 
     has_l_bdy = l_fin >= 3
     has_r_bdy = r_fin >= 3
-    # Require outward-nondecreasing exterior-perimeter excess unconditionally so inward-peaked
-    # radial PSF expansion on variable bright stars never triggers wide-field glare blanking.
-    zero_col = np.zeros((n_tpf, 1), dtype=np.int64)
-    inward_r_for_l = np.concatenate([excess_sat[:, 1:], zero_col], axis=1)
-    inward_l_for_r = np.concatenate([zero_col, excess_sat[:, :-1]], axis=1)
-    ext_l_ok = has_l_bdy & (excess_l_sat >= inward_r_for_l)
-    ext_r_ok = has_r_bdy & (excess_r_sat >= inward_l_for_r)
+    # Compare lateral inward neighbours over the exact same 2D lateral-perimeter row mask so
+    # T-aperture crossbar rows never create a false deficit against shaft-edge saturation.
+    ext_l_ok = has_l_bdy & (excess_l_sat >= excess_l_in)
+    ext_r_ok = has_r_bdy & (excess_r_sat >= excess_r_in)
     ext_bdy_sat = np.maximum(
         np.where(ext_l_ok, excess_l_sat, 0),
         np.where(ext_r_ok, excess_r_sat, 0),
@@ -2465,7 +2526,22 @@ def _refine_wide_glare_cadences(
     max_right_c = (nx - 1) - np.argmax(right_hit[:, ::-1], axis=1)
     both_bdy_ramp = (n_act >= 4) & has_left & has_right & ((max_right_c - min_left_c) >= 3)
 
-    return glare | bdy_wedge_3col | bdy_wedge_2col | both_bdy_ramp
+    # Top- or bottom-entering additive horizontal glare sheets (I_glare(y) + I_star(y, x) > I_sat)
+    # saturate slightly more rows on inner PSF-wing columns than outer edges while touching the
+    # same top or bottom 2D exterior perimeter across both outer non-core edges with shallow slope.
+    l_shallow = has_l_bdy & (excess_l_sat >= thresh_l10) & ((4 * excess_l_sat) >= (3 * excess_l_in))
+    r_shallow = has_r_bdy & (excess_r_sat >= thresh_r10) & ((4 * excess_r_sat) >= (3 * excess_r_in))
+    horiz_tb_glare = np.zeros(n_tpf, dtype=bool)
+    for exc_tb in (exc_bot, exc_top):
+        l_tb = noncore_col & exc_tb & l_shallow
+        r_tb = noncore_col & exc_tb & r_shallow
+        has_ltb = np.any(l_tb, axis=1)
+        has_rtb = np.any(r_tb, axis=1)
+        c_ltb = np.argmax(l_tb, axis=1)
+        c_rtb = (nx - 1) - np.argmax(r_tb[:, ::-1], axis=1)
+        horiz_tb_glare |= (n_act >= 4) & has_ltb & has_rtb & ((c_rtb - c_ltb) >= 3)
+
+    return glare | bdy_wedge_3col | bdy_wedge_2col | both_bdy_ramp | horiz_tb_glare
 
 
 def _recurrent_connected_raw_sat_2d(
@@ -2995,14 +3071,18 @@ def _scan_col_perimeter_counts_chunks(
     combined_matched: np.ndarray,
     chunk_rows: int,
 ) -> _ColPerimeterCounts:
-    """Stream lightweight ``(n_tpf, nx)`` total and 2D lateral-perimeter column counts."""
+    """Stream lightweight ``(n_tpf, nx)`` total and 2D exterior-perimeter column counts."""
     dtype = np.int16 if ctx.ny <= 30000 else np.int32
     n_fin = np.zeros((ctx.n_tpf, ctx.nx), dtype=dtype)
     n_sat = np.zeros((ctx.n_tpf, ctx.nx), dtype=dtype)
     l_fin = np.zeros((ctx.n_tpf, ctx.nx), dtype=dtype)
     l_sat = np.zeros((ctx.n_tpf, ctx.nx), dtype=dtype)
+    l_in = np.zeros((ctx.n_tpf, ctx.nx), dtype=dtype)
     r_fin = np.zeros((ctx.n_tpf, ctx.nx), dtype=dtype)
     r_sat = np.zeros((ctx.n_tpf, ctx.nx), dtype=dtype)
+    r_in = np.zeros((ctx.n_tpf, ctx.nx), dtype=dtype)
+    b_sat = np.zeros((ctx.n_tpf, ctx.nx), dtype=bool)
+    t_sat = np.zeros((ctx.n_tpf, ctx.nx), dtype=bool)
     for t0 in range(0, ctx.n_tpf, chunk_rows):
         t1 = min(t0 + chunk_rows, ctx.n_tpf)
         if not np.any(combined_matched[t0:t1]):
@@ -3012,15 +3092,28 @@ def _scan_col_perimeter_counts_chunks(
         )
         pc = _col_perimeter_counts(fin_c, sat_fin_c)
         n_fin[t0:t1], n_sat[t0:t1] = pc.n_fin, pc.n_sat
-        l_fin[t0:t1], l_sat[t0:t1] = pc.left_bdy_fin, pc.left_bdy_sat
-        r_fin[t0:t1], r_sat[t0:t1] = pc.right_bdy_fin, pc.right_bdy_sat
+        l_fin[t0:t1], l_sat[t0:t1], l_in[t0:t1] = (
+            pc.left_bdy_fin,
+            pc.left_bdy_sat,
+            pc.left_inward_sat,
+        )
+        r_fin[t0:t1], r_sat[t0:t1], r_in[t0:t1] = (
+            pc.right_bdy_fin,
+            pc.right_bdy_sat,
+            pc.right_inward_sat,
+        )
+        b_sat[t0:t1], t_sat[t0:t1] = pc.bot_bdy_sat, pc.top_bdy_sat
     return _ColPerimeterCounts(
         n_fin=n_fin,
         n_sat=n_sat,
         left_bdy_fin=l_fin,
         left_bdy_sat=l_sat,
+        left_inward_sat=l_in,
         right_bdy_fin=r_fin,
         right_bdy_sat=r_sat,
+        right_inward_sat=r_in,
+        bot_bdy_sat=b_sat,
+        top_bdy_sat=t_sat,
     )
 
 
@@ -3369,12 +3462,13 @@ def _run_cold_alternate_pass(
     m_hat_stamp = np.full((ctx.n_tpf, ctx.nx), np.nan, dtype=np.float64)
     m_err_stamp = np.full((ctx.n_tpf, ctx.nx), np.nan, dtype=np.float64)
     cal_smear_err = np.full((ctx.n_tpf, ctx.nx), np.nan, dtype=np.float64)
+    cad_fin_all = np.zeros((ctx.n_tpf, ctx.nx), dtype=bool)
+    max_abs_e = 1.0
     has_any_clean_sector = bool(np.any(good_cad & (~wide_glare_cad)))
     n_clean_fin_col = np.zeros(ctx.nx, dtype=np.int64)
-    n_clean_resolved_col = np.zeros(ctx.nx, dtype=np.int64)
+    n_clean_bridged_col = np.zeros(ctx.nx, dtype=np.int64)
     n_any_fin_col = np.zeros(ctx.nx, dtype=np.int64)
-    n_any_resolved_col = np.zeros(ctx.nx, dtype=np.int64)
-    chunk_unres_list: list[tuple[int, int, np.ndarray]] = []
+    n_any_bridged_col = np.zeros(ctx.nx, dtype=np.int64)
     for t0 in range(0, ctx.n_tpf, chunk_rows):
         t1 = min(t0 + chunk_rows, ctx.n_tpf)
         e_c, sig_c, sat_c = _calibrate_presmear_chunk(ctx, out_params, combined_matched, t0, t1)
@@ -3384,7 +3478,11 @@ def _run_cold_alternate_pass(
             sat_c & np.isfinite(e_c), raw_sat_2d, ctx.col_outputs, glare_c
         )
         e_masked_c = np.where(trans_c, np.nan, e_c) if np.any(trans_c) else e_c
-        mh_c, me_c, unres_c, _ = _estimate_alternate_smear_stamp(
+        if alt_cfg.saturation_limit is None:
+            fin_vals = e_masked_c[np.isfinite(e_masked_c)]
+            if fin_vals.size > 0:
+                max_abs_e = max(max_abs_e, float(np.max(np.abs(fin_vals))))
+        mh_c, me_c, _, _ = _estimate_alternate_smear_stamp(
             sci_pre_smear=e_masked_c,
             sci_sigma_pre=sig_c,
             flat_2d=ctx.flat_cutout,
@@ -3402,21 +3500,21 @@ def _run_cold_alternate_pass(
             precomputed_bleed_mask=c_bleed_mask,
             finite_mask_2d=any_finite_2d,
             collat_sm_sat_2d=collat_sm_sat_2d[t0:t1],
+            apply_unresolved_fallback=False,
         )
         if np.any(glare_c):
             mh_c[glare_c, :] = np.nan
             me_c[glare_c, :] = np.nan
         m_hat_stamp[t0:t1], m_err_stamp[t0:t1] = mh_c, me_c
         cad_fin_c = np.any(np.isfinite(e_masked_c), axis=1)
+        cad_fin_all[t0:t1] = cad_fin_c
+        bridged_c = c_bleed_mask[None, :] & np.isfinite(mh_c)
         if np.any(cad_fin_c):
-            cnt_any = np.sum(cad_fin_c, axis=0)
-            n_any_fin_col += cnt_any
-            n_any_resolved_col += np.where(unres_c, 0, cnt_any)
-            chunk_unres_list.append((t0, t1, unres_c.copy()))
+            n_any_fin_col += np.sum(cad_fin_c, axis=0)
+            n_any_bridged_col += np.sum(cad_fin_c & bridged_c, axis=0)
         if np.any(clean_c):
-            cnt_clean = np.sum(cad_fin_c[clean_c], axis=0)
-            n_clean_fin_col += cnt_clean
-            n_clean_resolved_col += np.where(unres_c, 0, cnt_clean)
+            n_clean_fin_col += np.sum(cad_fin_c[clean_c], axis=0)
+            n_clean_bridged_col += np.sum(cad_fin_c[clean_c] & bridged_c[clean_c], axis=0)
         cse_c = me_c / smear_rate_denom
         if not np.all(combined_matched[t0:t1]):
             cse_c[~combined_matched[t0:t1]] = np.nan
@@ -3434,31 +3532,62 @@ def _run_cold_alternate_pass(
             transient_mask_c=trans_c,
         )
 
-    # Stamp SMEAR_UNRESOLVED whenever a bleed column is unresolved on > 20% of its clean
-    # non-glare finite cadences (5 * resolved < 4 * fin), reserving per-chunk NaN blanking
-    # strictly for <= 20%-duty transient unresolved chunks.
+    # Stamp SMEAR_UNRESOLVED whenever a bleed column is unbridged on > 20% of its clean
+    # non-glare finite cadences (5 * bridged < 4 * fin), matching single-chunk runs across
+    # all chunk_rows sizes and backfilling unresolved columns uniformly across all chunks.
     unres_per_col = np.where(
         has_any_clean_sector & (n_clean_fin_col > 0),
-        (5 * n_clean_resolved_col) < (4 * n_clean_fin_col),
-        (n_any_fin_col > 0) & ((5 * n_any_resolved_col) < (4 * n_any_fin_col)),
+        (5 * n_clean_bridged_col) < (4 * n_clean_fin_col),
+        (n_any_fin_col > 0) & ((5 * n_any_bridged_col) < (4 * n_any_fin_col)),
     )
     unresolved_cols = c_bleed_mask & unres_per_col
 
-    has_ferr = "FLUX_ERR" in (ctx.hdul[1].data.names or ())
-    for t0, t1, unres_c in chunk_unres_list:
-        trans_unres_c = unres_c & (~unresolved_cols)
-        if not np.any(trans_unres_c):
-            continue
-        m_hat_stamp[t0:t1, trans_unres_c] = np.nan
-        m_err_stamp[t0:t1, trans_unres_c] = np.nan
-        cal_smear_err[t0:t1, trans_unres_c] = np.nan
-        flux_upd = np.asarray(ctx.hdul[1].data["FLUX"][t0:t1], dtype=np.float32).copy()
-        flux_upd[:, :, trans_unres_c] = np.float32(np.nan)
-        ctx.hdul[1].data["FLUX"][t0:t1] = flux_upd
-        if has_ferr:
-            ferr_upd = np.asarray(ctx.hdul[1].data["FLUX_ERR"][t0:t1], dtype=np.float32).copy()
-            ferr_upd[:, :, trans_unres_c] = np.float32(np.nan)
-            ctx.hdul[1].data["FLUX_ERR"][t0:t1] = ferr_upd
+    if np.any(unresolved_cols):
+        sat_lim = alt_cfg.saturation_limit
+        sat_scale = (
+            float(sat_lim)
+            if (sat_lim is not None and np.isfinite(sat_lim) and sat_lim > 0.0)
+            else max_abs_e
+        )
+        unres_smear_scale = (
+            float(TESS_PARALLEL_SHIFTS) * float(alt_cfg.row_smear_weight) * sat_scale
+        )
+        _populate_unresolved_smear_fallback(
+            m_hat=m_hat_stamp,
+            m_err=m_err_stamp,
+            unresolved_col_mask=unresolved_cols,
+            finite_cad_2d=cad_fin_all & (~wide_glare_cad)[:, None],
+            off_target_smear=off_sm_vec,
+            off_target_smear_err=off_err_vec,
+            unres_smear_scale=unres_smear_scale,
+        )
+        cal_smear_err = m_err_stamp / smear_rate_denom
+        if not np.all(combined_matched):
+            cal_smear_err[~combined_matched] = np.nan
+        if np.any(wide_glare_cad):
+            cal_smear_err[wide_glare_cad, :] = np.nan
+        for t0 in range(0, ctx.n_tpf, chunk_rows):
+            t1 = min(t0 + chunk_rows, ctx.n_tpf)
+            e_c, sig_c, sat_c = _calibrate_presmear_chunk(
+                ctx, out_params, combined_matched, t0, t1
+            )
+            glare_c = wide_glare_cad[t0:t1]
+            trans_c = _build_transient_sci_mask_chunk(
+                sat_c & np.isfinite(e_c), raw_sat_2d, ctx.col_outputs, glare_c
+            )
+            e_masked_c = np.where(trans_c, np.nan, e_c) if np.any(trans_c) else e_c
+            _write_calibrated_chunk(
+                ctx.hdul[1],
+                t0=t0,
+                t1=t1,
+                e_chunk=e_masked_c,
+                sig_chunk=sig_c,
+                m_hat_c=m_hat_stamp[t0:t1],
+                cal_smear_err_c=cal_smear_err[t0:t1],
+                denom_rate=denom_rate,
+                matched_c=combined_matched[t0:t1],
+                transient_mask_c=trans_c,
+            )
 
     return m_hat_stamp, m_err_stamp, cal_smear_err, unresolved_cols
 

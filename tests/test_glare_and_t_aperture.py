@@ -804,8 +804,9 @@ def test_sweeping_partial_height_diagonal_glare_ramps_and_sirius_s06(
     with fits.open(b_t.tpf_path, mode="update", memmap=False) as hdul:
         raw_t = hdul[1].data["RAW_CNTS"].copy()
         raw_t[:, 15:46, 10] = 15_000_000
-        # 18-row partial glare entering top of T-shaft (cols 6..9) where wing cols 0..5 are -1!
-        raw_t[[5, 6], 42:, 6:10] = 15_000_000
+        # 25-row partial glare entering top of T-shaft (cols 6..9, rows 35..59) OVERLAPPING
+        # crossbar rows 35..36 (where wing cols 0..5 are finite on 35..36 and -1 on 37..59)!
+        raw_t[[5, 6], 35:, 6:10] = 15_000_000
         raw_t[:, t_corner] = -1
         hdul[1].data["RAW_CNTS"] = raw_t
         hdul.flush()
@@ -820,20 +821,22 @@ def test_sweeping_partial_height_diagonal_glare_ramps_and_sirius_s06(
     assert np.all(np.isnan(read_smear_err(cal_t, apply_quality_mask=False)[[5, 6]]))
     assert int(np.sum((read_pixel_quality(cal_t) == 0) & (~t_corner))) > 500
 
-    # Part 3: Bundled Sirius S06 RAW_CNTS slice with 6/32 60%-height sweeping glare cadences
+    # Part 3: Bundled Sirius S06 RAW_CNTS slice with 6/32 additive smooth vertical glare ramps
+    # (I_glare(y) + I_star(y, x) > I_sat saturating more rows on inner PSF-wing cols than edges!)
     nb_dir = Path(__file__).resolve().parent.parent / "notebooks"
     sirius_tpf = nb_dir / "tess2018349182459-s0006-0000000322899250-0126-s_tp.fits"
     sirius_sub = lk.read(str(sirius_tpf))[:32]
     sirius_sub.path = str(sirius_tpf)
-    raw_s = sirius_sub.hdu[1].data["RAW_CNTS"].copy()
+    raw_s = sirius_sub.hdu[1].data["RAW_CNTS"].astype(np.int64, copy=True)
     ny_s = raw_s.shape[1]
-    bot60 = int(round(0.60 * ny_s))
-    top60 = ny_s - bot60
+    y_idx = np.arange(ny_s, dtype=np.float64)
+    bot_ramp_adu = np.round(2.85e6 * np.exp(-y_idx / (0.65 * float(ny_s)))).astype(np.int64)
+    top_ramp_adu = bot_ramp_adu[::-1]
     s_bot = np.array([4, 5, 6], dtype=int)
     s_top = np.array([20, 21, 22], dtype=int)
-    raw_s[s_bot, :bot60, :] = 15_000_000
-    raw_s[s_top, top60:, :] = 15_000_000
-    sirius_sub.hdu[1].data["RAW_CNTS"] = raw_s
+    raw_s[s_bot] = np.minimum(raw_s[s_bot] + bot_ramp_adu[None, :, None], 18_000_000)
+    raw_s[s_top] = np.minimum(raw_s[s_top] + top_ramp_adu[None, :, None], 18_000_000)
+    sirius_sub.hdu[1].data["RAW_CNTS"] = raw_s.astype(sirius_sub.hdu[1].data["RAW_CNTS"].dtype)
 
     cal_sir = recalibrate_tpf(
         sirius_sub,
@@ -1450,6 +1453,82 @@ def test_edge_clipped_star_radial_variable_star_and_40pct_100pct_glare_slice(
     assert np.all(np.isnan(cal_100.hdu[1].data["FLUX"]))
     assert np.all(np.isnan(read_smear_err(cal_100, apply_quality_mask=False)))
 
+    # 4. Glare-free centrally peaked 40 x 5 bright-star cutout [15, 15, 30, 18, 10] (outer wing
+    # tie 15 == 15!) and two-star 40 x 10 cutout [15, 8, 0, 0, 12, 30, 12, 0, 8, 15] stay finite!
+    for label_pk, nx_pk, heights_pk in (
+        ("narrow_peak_tie", 5, (15, 15, 30, 18, 10)),
+        ("two_star_cutout", 10, (15, 8, 0, 0, 12, 30, 12, 0, 8, 15)),
+    ):
+        b_pk = tpf_builder(
+            tmp_path / label_pk,
+            col0_1based=210,
+            row0_1based=420,
+            nx=nx_pk,
+            ny=40,
+            n_cadences=16,
+            bleed_in_smrow=False,
+            include_bleed=False,
+            flag_bad_cadence=False,
+            noise_sigma=0.8,
+            sky_dark_level=65.0,
+            seed=412,
+        )
+        with fits.open(b_pk.tpf_path, mode="update", memmap=False) as hdul:
+            raw_pk = hdul[1].data["RAW_CNTS"].copy()
+            for c_i, h_i in enumerate(heights_pk):
+                if h_i > 0:
+                    y0 = (40 - h_i) // 2
+                    raw_pk[:, y0 : y0 + h_i, c_i] = 15_000_000
+            hdul[1].data["RAW_CNTS"] = raw_pk
+            hdul.flush()
+        cal_pk = recalibrate_tpf(
+            b_pk.tpf_path,
+            ddir=b_pk.ddir,
+            cache_dir=tmp_path / f"c_{label_pk}",
+            smear="standard",
+            offline=True,
+        )
+        assert np.all(np.isfinite(cal_pk.hdu[1].data["FLUX"]))
+
+    # 5. Synthetic bright star + smooth additive vertical glare ramp (raw += glare_ramp(y))
+    # where PSF wings make inner columns saturate more rows than col 0 / col 10!
+    b_add = tpf_builder(
+        tmp_path / "additive_horiz_glare",
+        col0_1based=210,
+        row0_1based=300,
+        nx=11,
+        ny=64,
+        n_cadences=24,
+        bleed_in_smrow=False,
+        include_bleed=True,
+        flag_bad_cadence=False,
+        noise_sigma=0.8,
+        sky_dark_level=75.0,
+        star_scale=35.0,
+        seed=413,
+    )
+    add_bot = np.array([5, 6], dtype=int)
+    add_top = np.array([15, 16], dtype=int)
+    y64 = np.arange(64, dtype=np.float64)
+    g_bot = np.round(2.65e6 * np.exp(-y64 / 42.0)).astype(np.int64)
+    with fits.open(b_add.tpf_path, mode="update", memmap=False) as hdul:
+        raw_a = hdul[1].data["RAW_CNTS"].astype(np.int64, copy=True)
+        raw_a[add_bot] = np.minimum(raw_a[add_bot] + g_bot[None, :, None], 18_000_000)
+        raw_a[add_top] = np.minimum(raw_a[add_top] + g_bot[::-1][None, :, None], 18_000_000)
+        hdul[1].data["RAW_CNTS"] = raw_a.astype(hdul[1].data["RAW_CNTS"].dtype)
+        hdul.flush()
+    cal_add = recalibrate_tpf(
+        b_add.tpf_path,
+        ddir=b_add.ddir,
+        cache_dir=tmp_path / "c_add_glare",
+        smear="standard",
+        offline=True,
+    )
+    add_glare = np.concatenate([add_bot, add_top])
+    add_clean = np.setdiff1d(np.arange(24), add_glare)
+    assert np.all(np.isnan(cal_add.hdu[1].data["FLUX"][add_glare]))
+    assert np.all(np.isfinite(cal_add.hdu[1].data["FLUX"][add_clean]))
+
 
 def test_nonconsecutive_smrow_cr_hits_respect_ccid80_channel_stops_and_lower_ccd(
     tpf_builder,
@@ -1717,24 +1796,42 @@ def test_multichunk_partial_flank_sat_chunk_invariance_and_per_col_unres_fallbac
             sh[1].data["SMROW_RAW"][:, :, sm_c0 + 7] = 15_000_000
             sh.flush()
 
-        cal_5 = recalibrate_tpf(
-            b_5ch.tpf_path,
-            ddir=b_5ch.ddir,
-            cache_dir=tmp_path / f"c_5ch_{label_rb1}",
-            smear="alternate",
-            chunk_rows=8,
-            offline=True,
-        )
-        pq_5 = read_pixel_quality(cal_5)
-        got_unres_7 = bool(np.all((pq_5[:, 7] & int(PixelQuality.SMEAR_UNRESOLVED)) != 0))
-        assert got_unres_7 is expect_unres
-        f5 = cal_5.hdu[1].data["FLUX"]
-        if not expect_unres:
-            # 1/5 bad chunk (32..39) blanked on col 7; clean chunks (0..31) finite!
-            assert np.all(np.isnan(f5[32:40, :14, 7]))
-            assert np.all(np.isfinite(f5[:32, :14, 7]))
-        else:
-            # 4/5 bad chunks: SMEAR_UNRESOLVED==True spatially, best-effort visual tip FLUX finite!
-            assert np.all(np.isfinite(f5[:, :12, 7]))
+        cal_by_ch = {
+            ch: recalibrate_tpf(
+                b_5ch.tpf_path,
+                ddir=b_5ch.ddir,
+                cache_dir=tmp_path / f"c_5ch_{label_rb1}_{ch}",
+                smear="alternate",
+                chunk_rows=ch,
+                offline=True,
+            )
+            for ch in (8, 16, 40)
+        }
+        cal_ref5 = cal_by_ch[40]
+        pq_ref5 = read_pixel_quality(cal_ref5)
+        f_ref5 = cal_ref5.hdu[1].data["FLUX"]
+        se_ref5 = read_smear_err(cal_ref5, apply_quality_mask=False)
+        assert se_ref5 is not None
+        for ch_k, cal_5 in cal_by_ch.items():
+            pq_5 = read_pixel_quality(cal_5)
+            np.testing.assert_array_equal(
+                pq_5, pq_ref5, err_msg=f"PQ mismatch at chunk_rows={ch_k}"
+            )
+            got_unres_7 = bool(np.all((pq_5[:, 7] & int(PixelQuality.SMEAR_UNRESOLVED)) != 0))
+            assert got_unres_7 is expect_unres
+            f5 = cal_5.hdu[1].data["FLUX"]
+            se5 = read_smear_err(cal_5, apply_quality_mask=False)
+            assert se5 is not None
+            np.testing.assert_array_equal(np.isnan(f5), np.isnan(f_ref5))
+            np.testing.assert_allclose(f5, f_ref5, rtol=2e-3, atol=0.5, equal_nan=True)
+            np.testing.assert_allclose(se5, se_ref5, rtol=2e-3, atol=0.5, equal_nan=True)
+            if not expect_unres:
+                # 1/5 bad chunk (32..39) blanked on col 7; clean chunks (0..31) finite!
+                assert np.all(np.isnan(f5[32:40, :14, 7]))
+                assert np.all(np.isfinite(f5[:32, :14, 7]))
+            else:
+                # 4/5 bad chunks: SMEAR_UNRESOLVED==True spatially, visual tip FLUX finite on 0..39!
+                assert np.all(np.isfinite(f5[:, :12, 7]))
+                assert np.all(se5[:, 7] > 500.0)
 
 
