@@ -2231,22 +2231,70 @@ def _detect_collat_glare_and_sat_512(
         fin_clean = np.isfinite(sm_512[clean_sm])
         fin_cnt = np.sum(fin_clean, axis=0)
         sat_cnt = np.sum(sm_sat_cad[clean_sm] & fin_clean, axis=0)
-        min_rec = np.maximum(2, np.ceil(0.15 * fin_cnt)).astype(np.int64)
-        sm_sat_512 = (sat_cnt >= min_rec) | ((fin_cnt > 0) & (fin_cnt <= 2) & (sat_cnt >= 1))
+        sm_sat_512 = (sat_cnt >= 2) | ((fin_cnt > 0) & (fin_cnt <= 2) & (sat_cnt >= 1))
     else:
         sm_sat_512 = np.zeros(512, dtype=bool)
 
     return out_glare, sm_sat_512, sm_finite_512
 
 
-def _col_fin_and_sat_counts(
+@dataclass(frozen=True)
+class _ColPerimeterCounts:
+    """Compact ``O(N_t * N_x)`` per-column finite, saturated, and 2D lateral-perimeter counts."""
+
+    n_fin: np.ndarray
+    n_sat: np.ndarray
+    left_bdy_fin: np.ndarray
+    left_bdy_sat: np.ndarray
+    right_bdy_fin: np.ndarray
+    right_bdy_sat: np.ndarray
+
+
+def _col_perimeter_counts(
     fin_3d: np.ndarray, sat_fin_3d: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return compact per-(cadence, column) finite and saturated row counts."""
-    count_dtype = np.int16 if fin_3d.shape[1] <= 30000 else np.int32
-    return (
-        np.sum(fin_3d, axis=1, dtype=np.int64).astype(count_dtype),
-        np.sum(sat_fin_3d, axis=1, dtype=np.int64).astype(count_dtype),
+) -> _ColPerimeterCounts:
+    """Compute compact ``(m, nx)`` total and true-2D lateral-perimeter finite/saturated counts."""
+    m, ny, nx = fin_3d.shape
+    dtype = np.int16 if ny <= 30000 else np.int32
+    n_fin = np.sum(fin_3d, axis=1, dtype=np.int64).astype(dtype)
+    n_sat = np.sum(sat_fin_3d, axis=1, dtype=np.int64).astype(dtype)
+    if nx == 0 or m == 0:
+        z = np.zeros((m, nx), dtype=dtype)
+        return _ColPerimeterCounts(n_fin, n_sat, z, z.copy(), z.copy(), z.copy())
+
+    left_bdy_fin = np.empty((m, nx), dtype=dtype)
+    left_bdy_sat = np.empty((m, nx), dtype=dtype)
+    left_bdy_fin[:, 0] = n_fin[:, 0]
+    left_bdy_sat[:, 0] = n_sat[:, 0]
+    if nx > 1:
+        is_left_2d = ~fin_3d[:, :, :-1]
+        left_bdy_fin[:, 1:] = np.sum(fin_3d[:, :, 1:] & is_left_2d, axis=1, dtype=np.int64).astype(
+            dtype
+        )
+        left_bdy_sat[:, 1:] = np.sum(
+            sat_fin_3d[:, :, 1:] & is_left_2d, axis=1, dtype=np.int64
+        ).astype(dtype)
+
+    right_bdy_fin = np.empty((m, nx), dtype=dtype)
+    right_bdy_sat = np.empty((m, nx), dtype=dtype)
+    right_bdy_fin[:, -1] = n_fin[:, -1]
+    right_bdy_sat[:, -1] = n_sat[:, -1]
+    if nx > 1:
+        is_right_2d = ~fin_3d[:, :, 1:]
+        right_bdy_fin[:, :-1] = np.sum(
+            fin_3d[:, :, :-1] & is_right_2d, axis=1, dtype=np.int64
+        ).astype(dtype)
+        right_bdy_sat[:, :-1] = np.sum(
+            sat_fin_3d[:, :, :-1] & is_right_2d, axis=1, dtype=np.int64
+        ).astype(dtype)
+
+    return _ColPerimeterCounts(
+        n_fin=n_fin,
+        n_sat=n_sat,
+        left_bdy_fin=left_bdy_fin,
+        left_bdy_sat=left_bdy_sat,
+        right_bdy_fin=right_bdy_fin,
+        right_bdy_sat=right_bdy_sat,
     )
 
 
@@ -2265,8 +2313,9 @@ def _col_act_and_sheet_sat(
     fin_3d: np.ndarray, sat_fin_3d: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return per-(cadence, column) active mask and >=75%-height sheet-saturation mask."""
-    c_fin, c_sat = _col_fin_and_sat_counts(fin_3d, sat_fin_3d)
-    return _col_act_and_sheet_sat_from_counts(c_fin, c_sat)
+    n_fin = np.sum(fin_3d, axis=1, dtype=np.int64)
+    n_sat = np.sum(sat_fin_3d, axis=1, dtype=np.int64)
+    return _col_act_and_sheet_sat_from_counts(n_fin, n_sat)
 
 
 def _detect_science_wide_glare_pass1(
@@ -2293,18 +2342,22 @@ def _detect_science_wide_glare_pass1(
 
 
 def _refine_wide_glare_cadences(
-    col_n_fin: np.ndarray,
-    col_n_sat: np.ndarray,
+    counts: _ColPerimeterCounts,
     collat_glare_cad: np.ndarray,
     good_cad: np.ndarray,
 ) -> np.ndarray:
-    """Combine collateral glare, full-height sheet glare, and partial-height glare ramps."""
-    n_fin = np.asarray(col_n_fin, dtype=np.int64)
-    n_sat = np.asarray(col_n_sat, dtype=np.int64)
+    """Combine collateral glare, full-height sheet glare, and 2D exterior-perimeter glare ramps."""
+    n_fin = np.asarray(counts.n_fin, dtype=np.int64)
+    n_sat = np.asarray(counts.n_sat, dtype=np.int64)
+    l_fin = np.asarray(counts.left_bdy_fin, dtype=np.int64)
+    l_sat = np.asarray(counts.left_bdy_sat, dtype=np.int64)
+    r_fin = np.asarray(counts.right_bdy_fin, dtype=np.int64)
+    r_sat = np.asarray(counts.right_bdy_sat, dtype=np.int64)
+
     n_tpf, nx = n_fin.shape
     col_act, col_sheet_sat = _col_act_and_sheet_sat_from_counts(n_fin, n_sat)
     glare = collat_glare_cad | _detect_science_wide_glare_pass1(col_act, col_sheet_sat)
-    if n_tpf == 0 or nx == 0:
+    if n_tpf == 0 or nx < 4:
         return glare
 
     n_act = np.sum(col_act, axis=1)
@@ -2313,115 +2366,154 @@ def _refine_wide_glare_cadences(
         return glare
 
     tot_fin = np.sum(n_fin, axis=1)
-    tot_sat = np.sum(n_sat, axis=1)
-    med_fin_q = float(np.median(tot_fin[quiet_cand]))
-    base_q = quiet_cand & (tot_fin >= 0.5 * med_fin_q)
-    if not np.any(base_q):
-        base_q = quiet_cand
-    q20_sat = float(np.percentile(tot_sat[base_q], 20.0))
-    quiet_ref = quiet_cand & (tot_sat <= q20_sat + max(4.0, 0.03 * med_fin_q))
-    if not np.any(quiet_ref):
-        quiet_ref = quiet_cand
+    max_tot_fin = int(np.max(tot_fin[quiet_cand]))
+    pop_cand = quiet_cand & (tot_fin >= max(1, int(0.5 * max_tot_fin)))
+    if not np.any(pop_cand):
+        pop_cand = quiet_cand
 
-    n_q = int(np.sum(quiet_ref))
-    col_half_sat = col_act & (n_sat >= np.maximum(1, np.ceil(0.50 * n_fin)).astype(np.int64))
-    core_cols = np.sum(col_half_sat[quiet_ref], axis=0) > (n_q // 2)
+    max_col_fin = np.max(n_fin[pop_cand], axis=0)
+    base_col = np.zeros(nx, dtype=np.int64)
+    base_l_bdy = np.zeros(nx, dtype=np.int64)
+    base_r_bdy = np.zeros(nx, dtype=np.int64)
+    for c in range(nx):
+        if max_col_fin[c] <= 0:
+            continue
+        c_ok = pop_cand & (n_fin[:, c] >= max(1, int(0.9 * max_col_fin[c])))
+        if not np.any(c_ok):
+            c_ok = pop_cand & (n_fin[:, c] > 0)
+        if np.any(c_ok):
+            base_col[c] = int(np.min(n_sat[c_ok, c]))
+            base_l_bdy[c] = int(np.min(l_sat[c_ok, c]))
+            base_r_bdy[c] = int(np.min(r_sat[c_ok, c]))
+
+    core_cols = (max_col_fin > 0) & (
+        base_col >= np.maximum(1, np.ceil(0.50 * max_col_fin)).astype(np.int64)
+    )
+    if int(np.sum(core_cols)) >= max(3, (nx + 1) // 2) and (core_cols[0] or core_cols[-1]):
+        core_cols = np.zeros(nx, dtype=bool)
+        base_col[:] = 0
+        base_l_bdy[:] = 0
+        base_r_bdy[:] = 0
+
     dil_core = core_cols.copy()
-    if nx > 1:
-        dil_core[1:] |= core_cols[:-1]
-        dil_core[:-1] |= core_cols[1:]
+    dil_core[1:] |= core_cols[:-1]
+    dil_core[:-1] |= core_cols[1:]
 
-    q_base_col = np.floor(np.median(n_sat[quiet_ref], axis=0)).astype(np.int64)
-    noncore_fin = np.maximum(n_fin - q_base_col[None, :], 0)
-    excess_sat = np.maximum(n_sat - q_base_col[None, :], 0)
+    noncore_fin = np.maximum(n_fin - base_col[None, :], 0)
+    excess_sat = np.maximum(n_sat - base_col[None, :], 0)
+    excess_l_sat = np.maximum(l_sat - base_l_bdy[None, :], 0)
+    excess_r_sat = np.maximum(r_sat - base_r_bdy[None, :], 0)
     noncore_col = col_act & (~dil_core)[None, :]
 
-    nc_col_fin = np.sum(np.where(noncore_col, noncore_fin, 0), axis=1)
-    nc_col_sat = np.sum(np.where(noncore_col, excess_sat, 0), axis=1)
-    area_nc_cols = (nc_col_fin >= 10) & (
-        nc_col_sat >= np.maximum(4, np.ceil(0.20 * nc_col_fin)).astype(np.int64)
+    has_l_bdy = l_fin >= 3
+    has_r_bdy = r_fin >= 3
+    # When a boundary column already has stationary stellar PSF-wing saturation (base_*_bdy > 0),
+    # require outward-nondecreasing excess so inward-peaked stellar variability cannot trigger.
+    zero_col = np.zeros((n_tpf, 1), dtype=np.int64)
+    inward_r_for_l = np.concatenate([excess_sat[:, 1:], zero_col], axis=1)
+    inward_l_for_r = np.concatenate([zero_col, excess_sat[:, :-1]], axis=1)
+    ext_l_ok = has_l_bdy & ((base_l_bdy == 0)[None, :] | (excess_l_sat >= inward_r_for_l))
+    ext_r_ok = has_r_bdy & ((base_r_bdy == 0)[None, :] | (excess_r_sat >= inward_l_for_r))
+    ext_bdy_sat = np.maximum(
+        np.where(ext_l_ok, excess_l_sat, 0),
+        np.where(ext_r_ok, excess_r_sat, 0),
     )
-    all_nc_fin = np.sum(noncore_fin, axis=1)
-    all_nc_sat = np.sum(excess_sat, axis=1)
-    area_all_cols = (all_nc_fin >= 15) & (
-        all_nc_sat >= np.maximum(6, np.ceil(0.20 * all_nc_fin)).astype(np.int64)
+
+    thresh_p15 = np.maximum(2, np.minimum(10, np.ceil(0.15 * noncore_fin))).astype(np.int64)
+    nc_col_p15 = noncore_col & (excess_sat >= thresh_p15)
+    nc_bdy_p15 = noncore_col & (ext_l_ok | ext_r_ok) & (ext_bdy_sat >= thresh_p15)
+    bdy_wedge_3col = (
+        (n_act >= 4) & np.any(nc_bdy_p15, axis=1) & (np.sum(nc_col_p15, axis=1) >= 3)
     )
-    ramp_glare = area_nc_cols | area_all_cols
 
-    if nx >= 4:
-        is_left_bdy = np.zeros((n_tpf, nx), dtype=bool)
-        is_right_bdy = np.zeros((n_tpf, nx), dtype=bool)
-        is_left_bdy[:, 0] = col_act[:, 0]
-        is_left_bdy[:, 1:] = col_act[:, 1:] & (n_fin[:, 1:] > (n_fin[:, :-1] + 2))
-        is_right_bdy[:, -1] = col_act[:, -1]
-        is_right_bdy[:, :-1] = col_act[:, :-1] & (n_fin[:, :-1] > (n_fin[:, 1:] + 2))
-        is_lat_bdy = is_left_bdy | is_right_bdy
+    thresh_p25 = np.maximum(4, np.minimum(16, np.ceil(0.25 * noncore_fin))).astype(np.int64)
+    thresh_p15_2c = np.maximum(3, thresh_p15)
+    nc_bdy_p25 = noncore_col & (ext_l_ok | ext_r_ok) & (ext_bdy_sat >= thresh_p25)
+    nc_col_p15_2c = noncore_col & (excess_sat >= thresh_p15_2c)
+    bdy_wedge_2col = (
+        (n_act >= 4) & np.any(nc_bdy_p25, axis=1) & (np.sum(nc_col_p15_2c, axis=1) >= 2)
+    )
 
-        thresh_p15 = np.maximum(2, np.minimum(10, np.ceil(0.15 * noncore_fin))).astype(np.int64)
-        nc_p15 = noncore_col & (excess_sat >= thresh_p15)
-        bdy_ramp_3col = (
-            (n_act >= 4)
-            & np.any(nc_p15 & is_lat_bdy, axis=1)
-            & (np.sum(nc_p15, axis=1) >= 3)
-        )
+    thresh_l10 = np.maximum(
+        2, np.minimum(6, np.ceil(0.10 * np.maximum(l_fin - base_l_bdy[None, :], 0)))
+    ).astype(np.int64)
+    thresh_r10 = np.maximum(
+        2, np.minimum(6, np.ceil(0.10 * np.maximum(r_fin - base_r_bdy[None, :], 0)))
+    ).astype(np.int64)
+    left_hit = noncore_col & has_l_bdy & (excess_l_sat >= thresh_l10)
+    right_hit = noncore_col & has_r_bdy & (excess_r_sat >= thresh_r10)
+    has_left = np.any(left_hit, axis=1)
+    has_right = np.any(right_hit, axis=1)
+    min_left_c = np.argmax(left_hit, axis=1)
+    max_right_c = (nx - 1) - np.argmax(right_hit[:, ::-1], axis=1)
+    both_bdy_ramp = (n_act >= 4) & has_left & has_right & ((max_right_c - min_left_c) >= 3)
 
-        thresh_p25 = np.maximum(4, np.minimum(16, np.ceil(0.25 * noncore_fin))).astype(np.int64)
-        thresh_p15_2c = np.maximum(3, np.minimum(10, np.ceil(0.15 * noncore_fin))).astype(np.int64)
-        nc_p25_bdy = noncore_col & is_lat_bdy & (excess_sat >= thresh_p25)
-        nc_p15_2c = noncore_col & (excess_sat >= thresh_p15_2c)
-        bdy_ramp_2col = (
-            (n_act >= 4)
-            & np.any(nc_p25_bdy, axis=1)
-            & (np.sum(nc_p15_2c, axis=1) >= 2)
-        )
-
-        thresh_p10 = np.maximum(2, np.minimum(6, np.ceil(0.10 * noncore_fin))).astype(np.int64)
-        left_hit = noncore_col & is_left_bdy & (excess_sat >= thresh_p10)
-        right_hit = noncore_col & is_right_bdy & (excess_sat >= thresh_p10)
-        has_left = np.any(left_hit, axis=1)
-        has_right = np.any(right_hit, axis=1)
-        min_left_c = np.argmax(left_hit, axis=1)
-        max_right_c = (nx - 1) - np.argmax(right_hit[:, ::-1], axis=1)
-        both_bdy_ramp = (
-            (n_act >= 4) & has_left & has_right & ((max_right_c - min_left_c) >= 3)
-        )
-
-        ramp_glare = ramp_glare | bdy_ramp_3col | bdy_ramp_2col | both_bdy_ramp
-
-    return glare | ramp_glare
+    return glare | bdy_wedge_3col | bdy_wedge_2col | both_bdy_ramp
 
 
 def _recurrent_connected_raw_sat_2d(
     sat_count_2d: np.ndarray, fin_count_2d: np.ndarray
 ) -> np.ndarray:
-    """Build 2D stellar bleed core mask from >=15%-duty and >=5%-adjacent non-glare saturation."""
+    """Build 2D stellar bleed core mask from >=15% seeds, 1D vertical spill, & >=5% 1-px flank."""
     min_rec = np.maximum(2, np.ceil(0.15 * fin_count_2d)).astype(np.int64)
     recurrent = (sat_count_2d >= min_rec) | (
         (fin_count_2d > 0) & (fin_count_2d <= 2) & (sat_count_2d >= 1)
     )
     if not np.any(recurrent):
         return recurrent
-    adj = _dilate_vertical_bool(recurrent, radius=1)
-    if recurrent.shape[1] > 1:
-        adj[:, 1:] |= recurrent[:, :-1]
-        adj[:, :-1] |= recurrent[:, 1:]
+
+    # 1D vertical connected-component propagation along CCD columns (axis=0 only)
+    # through recurrent bleed-tip excursions (sat_count_2d >= 2), respecting column stops.
+    vert_cand = recurrent | (sat_count_2d >= 2)
+    ny, nx = vert_cand.shape
+    is_break = np.ones((ny, nx), dtype=np.int64)
+    if ny > 1:
+        is_break[1:] = (vert_cand[1:] != vert_cand[:-1]).astype(np.int64)
+    seg_id = np.cumsum(is_break, axis=0) + np.arange(nx, dtype=np.int64)[None, :] * (ny + 2)
+    vert_core = vert_cand & np.isin(seg_id, np.unique(seg_id[recurrent]))
+
+    adj = _dilate_vertical_bool(vert_core, radius=1)
+    if nx > 1:
+        adj[:, 1:] |= vert_core[:, :-1]
+        adj[:, :-1] |= vert_core[:, 1:]
     min_adj = np.maximum(1, np.ceil(0.05 * fin_count_2d)).astype(np.int64)
-    return recurrent | ((sat_count_2d >= min_adj) & adj)
+    return vert_core | ((sat_count_2d >= min_adj) & adj)
 
 
 def _recurrent_sm_sat_cols(
     collat_sm_sat_2d: np.ndarray,
     collat_smear_stamp: np.ndarray,
     clean_good: np.ndarray,
+    *,
+    raw_sat_2d: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Flag collateral smear columns with >=15%-duty saturation on non-glare good cadences."""
+    """Flag collateral smear columns with clustered/persistent stellar bleed on clean cadences."""
+    nx = collat_sm_sat_2d.shape[1]
     if not np.any(clean_good):
-        return np.zeros(collat_sm_sat_2d.shape[1], dtype=bool)
+        return np.zeros(nx, dtype=bool)
     fin_g = np.isfinite(collat_smear_stamp[clean_good])
+    sat_g = collat_sm_sat_2d[clean_good] & fin_g
     fin_cnt = np.sum(fin_g, axis=0)
-    sat_cnt = np.sum(collat_sm_sat_2d[clean_good] & fin_g, axis=0)
+    sat_cnt = np.sum(sat_g, axis=0)
     min_rec = np.maximum(2, np.ceil(0.15 * fin_cnt)).astype(np.int64)
-    return (sat_cnt >= min_rec) | ((fin_cnt > 0) & (fin_cnt <= 2) & (sat_cnt >= 1))
+    has_consec = (
+        np.any(sat_g[:-1] & sat_g[1:], axis=0)
+        if sat_g.shape[0] >= 2
+        else np.zeros(nx, dtype=bool)
+    )
+    sci_adj = np.zeros(nx, dtype=bool)
+    if raw_sat_2d is not None and raw_sat_2d.shape[1] == nx:
+        sci_cols = np.any(raw_sat_2d, axis=0)
+        sci_adj = sci_cols.copy()
+        if nx > 1:
+            sci_adj[1:] |= sci_cols[:-1]
+            sci_adj[:-1] |= sci_cols[1:]
+    return (
+        (sat_cnt >= min_rec)
+        | has_consec
+        | (sci_adj & (sat_cnt >= 2))
+        | ((fin_cnt > 0) & (fin_cnt <= 2) & (sat_cnt >= 1))
+    )
 
 
 def _build_transient_sci_mask_chunk(
@@ -2870,16 +2962,20 @@ def _presmear_fin_and_sat_chunk(
     return fin_chunk, sat_chunk
 
 
-def _scan_col_sat_counts_chunks(
+def _scan_col_perimeter_counts_chunks(
     ctx: _CalibrationContext,
     out_params: list[_OutputSliceParams],
     combined_matched: np.ndarray,
     chunk_rows: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Stream lightweight ``(n_tpf, nx)`` per-column finite and saturated row counts."""
-    count_dtype = np.int16 if ctx.ny <= 30000 else np.int32
-    col_n_fin = np.zeros((ctx.n_tpf, ctx.nx), dtype=count_dtype)
-    col_n_sat = np.zeros((ctx.n_tpf, ctx.nx), dtype=count_dtype)
+) -> _ColPerimeterCounts:
+    """Stream lightweight ``(n_tpf, nx)`` total and 2D lateral-perimeter column counts."""
+    dtype = np.int16 if ctx.ny <= 30000 else np.int32
+    n_fin = np.zeros((ctx.n_tpf, ctx.nx), dtype=dtype)
+    n_sat = np.zeros((ctx.n_tpf, ctx.nx), dtype=dtype)
+    l_fin = np.zeros((ctx.n_tpf, ctx.nx), dtype=dtype)
+    l_sat = np.zeros((ctx.n_tpf, ctx.nx), dtype=dtype)
+    r_fin = np.zeros((ctx.n_tpf, ctx.nx), dtype=dtype)
+    r_sat = np.zeros((ctx.n_tpf, ctx.nx), dtype=dtype)
     for t0 in range(0, ctx.n_tpf, chunk_rows):
         t1 = min(t0 + chunk_rows, ctx.n_tpf)
         if not np.any(combined_matched[t0:t1]):
@@ -2887,8 +2983,18 @@ def _scan_col_sat_counts_chunks(
         fin_c, sat_fin_c = _presmear_fin_and_sat_chunk(
             ctx, out_params, combined_matched, t0, t1
         )
-        col_n_fin[t0:t1], col_n_sat[t0:t1] = _col_fin_and_sat_counts(fin_c, sat_fin_c)
-    return col_n_fin, col_n_sat
+        pc = _col_perimeter_counts(fin_c, sat_fin_c)
+        n_fin[t0:t1], n_sat[t0:t1] = pc.n_fin, pc.n_sat
+        l_fin[t0:t1], l_sat[t0:t1] = pc.left_bdy_fin, pc.left_bdy_sat
+        r_fin[t0:t1], r_sat[t0:t1] = pc.right_bdy_fin, pc.right_bdy_sat
+    return _ColPerimeterCounts(
+        n_fin=n_fin,
+        n_sat=n_sat,
+        left_bdy_fin=l_fin,
+        left_bdy_sat=l_sat,
+        right_bdy_fin=r_fin,
+        right_bdy_sat=r_sat,
+    )
 
 
 def _persist_alt_caches(
@@ -3061,9 +3167,8 @@ def _scan_pass1_bloom(
         fin_all = np.isfinite(e_all)
         sat_fin_all = sat_all & fin_all
         any_fin_all_2d = np.any(fin_all, axis=0)
-        col_n_fin_all, col_n_sat_all = _col_fin_and_sat_counts(fin_all, sat_fin_all)
         wide_glare_cad = _refine_wide_glare_cadences(
-            col_n_fin_all, col_n_sat_all, collat_glare_cad, good_cad
+            _col_perimeter_counts(fin_all, sat_fin_all), collat_glare_cad, good_cad
         )
         clean_good = good_cad & (~wide_glare_cad)
         if np.any(clean_good):
@@ -3083,12 +3188,10 @@ def _scan_pass1_bloom(
             z_g = np.where(val_g, sub_g / sig_safe, np.inf)
             min_z_2d = np.min(z_g, axis=0)
     else:
-        col_n_fin_all, col_n_sat_all = _scan_col_sat_counts_chunks(
+        perim_counts = _scan_col_perimeter_counts_chunks(
             ctx, out_params, combined_matched, chunk_rows
         )
-        wide_glare_cad = _refine_wide_glare_cadences(
-            col_n_fin_all, col_n_sat_all, collat_glare_cad, good_cad
-        )
+        wide_glare_cad = _refine_wide_glare_cadences(perim_counts, collat_glare_cad, good_cad)
         clean_good = good_cad & (~wide_glare_cad)
         for t0 in range(0, ctx.n_tpf, chunk_rows):
             t1 = min(t0 + chunk_rows, ctx.n_tpf)
@@ -3132,7 +3235,7 @@ def _scan_pass1_bloom(
     raw_sat_2d = _recurrent_connected_raw_sat_2d(sat_count_2d, fin_count_2d)
     sat_bleed_2d = _build_sat_bleed_mask_from_raw_sat(raw_sat_2d, ctx.col_outputs)
     collat_sm_sat_cols = _recurrent_sm_sat_cols(
-        collat_sm_sat_2d, collat_smear_stamp, clean_good
+        collat_sm_sat_2d, collat_smear_stamp, clean_good, raw_sat_2d=raw_sat_2d
     )
     clean_rows_2d = _build_clean_rows_2d(
         raw_sat_2d, sat_bleed_2d, ctx.source_mask_2d, finite_mask_2d=any_finite_2d
@@ -3365,9 +3468,8 @@ def _apply_fixed_smear_chunks(
             )
         fin_c = np.isfinite(e_c)
         sat_fin_c = sat_c & fin_c
-        c_fin_single, c_sat_single = _col_fin_and_sat_counts(fin_c, sat_fin_c)
         wide_glare_cad = _refine_wide_glare_cadences(
-            c_fin_single, c_sat_single, eff_cglare, eff_good
+            _col_perimeter_counts(fin_c, sat_fin_c), eff_cglare, eff_good
         )
         clean_good = eff_good & (~wide_glare_cad)
         if good_cad is not None and np.any(clean_good):
@@ -3385,7 +3487,9 @@ def _apply_fixed_smear_chunks(
             sat_fin_c, raw_sat_2d, ctx.col_outputs, wide_glare_cad
         )
         if collat_sm_sat_2d is not None and collat_smear_stamp is not None:
-            sm_cols = _recurrent_sm_sat_cols(collat_sm_sat_2d, collat_smear_stamp, clean_good)
+            sm_cols = _recurrent_sm_sat_cols(
+                collat_sm_sat_2d, collat_smear_stamp, clean_good, raw_sat_2d=raw_sat_2d
+            )
             trans_sm = collat_sm_sat_2d & (~sm_cols)[None, :]
             if np.any(trans_sm):
                 cal_smear_err[trans_sm] = np.nan
@@ -3405,12 +3509,8 @@ def _apply_fixed_smear_chunks(
         )
         return cal_smear_err, (raw_sat_2d if good_cad is not None else None)
 
-    col_n_fin_all, col_n_sat_all = _scan_col_sat_counts_chunks(
-        ctx, out_params, combined_matched, chunk_rows
-    )
-    wide_glare_cad = _refine_wide_glare_cadences(
-        col_n_fin_all, col_n_sat_all, eff_cglare, eff_good
-    )
+    perim_all = _scan_col_perimeter_counts_chunks(ctx, out_params, combined_matched, chunk_rows)
+    wide_glare_cad = _refine_wide_glare_cadences(perim_all, eff_cglare, eff_good)
     clean_good = eff_good & (~wide_glare_cad)
 
     if good_cad is not None and np.any(clean_good):
@@ -3434,7 +3534,9 @@ def _apply_fixed_smear_chunks(
         cal_smear_err[wide_glare_cad, :] = np.nan
 
     if collat_sm_sat_2d is not None and collat_smear_stamp is not None:
-        sm_cols = _recurrent_sm_sat_cols(collat_sm_sat_2d, collat_smear_stamp, clean_good)
+        sm_cols = _recurrent_sm_sat_cols(
+            collat_sm_sat_2d, collat_smear_stamp, clean_good, raw_sat_2d=raw_sat_2d
+        )
         trans_sm_all_mc: np.ndarray | None = collat_sm_sat_2d & (~sm_cols)[None, :]
         if np.any(trans_sm_all_mc):
             cal_smear_err[trans_sm_all_mc] = np.nan
@@ -3750,13 +3852,14 @@ def recalibrate_tpf(
 ) -> lk.TargetPixelFile:
     """Recalibrate a TESS Target Pixel File from ``RAW_CNTS`` under ``HALOCVER = 1``.
 
-    Persistent (``>= 15%`` duty-cycle) and core-connected (``>= 5%`` duty-cycle) stellar full-well
-    bleed pixels on non-glare quality-passing cadences remain finite (clamped to ``linearity.xml``
+    Persistent (``>= 15%`` duty-cycle), 1D vertically core-connected (``sat_count >= 2`` along the
+    same CCD column), and 1-pixel core-shoulder (``>= 5%`` duty-cycle) stellar full-well bleed
+    pixels on non-glare quality-passing cadences remain finite (clamped to ``linearity.xml``
     ``max_domain``) and are flagged in the 2D ``PIXEL_QUALITY`` extension under
     ``PixelQuality.SAT_BLEED`` (including ``±1``-row vertical spill and the 1-pixel same-output
     downstream serial LDE undershoot neighbour). Non-persistent saturation events are dilated per
     cadence with the same ``±1``-row and downstream LDE kernel and masked to ``NaN`` in ``FLUX``
-    and ``FLUX_ERR``; full-height and partial-height wide-field Earth/Moon scattered-light glare
+    and ``FLUX_ERR``; full-height and partial-height 2D exterior-perimeter wide-field glare
     cadences mask ``FLUX``, ``FLUX_ERR``, and ``SMEAR_ERR`` to ``NaN`` across the entire frame.
     Sparse SPOC ``RAW_CNTS == -1`` pixels remain ``NaN`` without poisoning ``smear="alternate"``
     flank bridging, and unanchored bleed columns always stamp ``PixelQuality.SMEAR_UNRESOLVED``.
@@ -3791,12 +3894,14 @@ def desmear_calibrated_cutout(
 ) -> lk.TargetPixelFile:
     """Repair collateral-bleed smear corruption on calibrated FFI cutouts (e.g. ``TessCut``).
 
-    Recurrent and core-connected pixels exceeding ``saturation_flux_threshold`` on non-glare
-    quality-passing cadences are flagged in ``PIXEL_QUALITY`` under ``PixelQuality.SAT_BLEED``
-    (with ``±1``-row vertical and downstream LDE neighbour dilation). Single-cadence localized
-    saturation is dilated per cadence and masked to ``NaN`` in ``FLUX`` and ``FLUX_ERR``, while
-    wide-field glare cadences mask ``FLUX``, ``FLUX_ERR``, and ``SMEAR_ERR`` to ``NaN`` across
-    the entire frame.
+    Persistent (``>= 15%`` duty-cycle), 1D vertically core-connected (``sat_count >= 2`` along the
+    same CCD column), and 1-pixel core-shoulder (``>= 5%`` duty-cycle) pixels exceeding
+    ``saturation_flux_threshold`` on non-glare quality-passing cadences are flagged in
+    ``PIXEL_QUALITY`` under ``PixelQuality.SAT_BLEED`` (with ``±1``-row vertical and downstream
+    LDE neighbour dilation). Non-persistent localized saturation events are dilated per cadence
+    and masked to ``NaN`` in ``FLUX`` and ``FLUX_ERR``, while full-height and partial-height 2D
+    exterior-perimeter wide-field glare cadences mask ``FLUX``, ``FLUX_ERR``, and ``SMEAR_ERR``
+    to ``NaN`` across the entire frame.
     """
     hdul, src_path, quality_bitmask = _clone_input_tpf(tpf)
     hdr0, hdu1, hdr2 = hdul[0].header, hdul[1], hdul[2].header
@@ -3871,10 +3976,8 @@ def desmear_calibrated_cutout(
     good_cad = quality_mask if np.any(quality_mask) else np.ones(n_tpf, dtype=bool)
     fin_all_cut = np.isfinite(u_in)
     sci_sat_3d = fin_all_cut & (u_in > float(saturation_flux_threshold))
-    cut_n_fin, cut_n_sat = _col_fin_and_sat_counts(fin_all_cut, sci_sat_3d)
     wide_glare_cut = _refine_wide_glare_cadences(
-        cut_n_fin,
-        cut_n_sat,
+        _col_perimeter_counts(fin_all_cut, sci_sat_3d),
         np.zeros(n_tpf, dtype=bool),
         good_cad,
     )

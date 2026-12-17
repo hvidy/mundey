@@ -171,7 +171,7 @@ def test_sub20_percent_4col_stellar_smrow_bloom_and_transient_unbridged_smrow_sa
     tpf_builder,
     tmp_path: Path,
 ) -> None:
-    """16% (<20%) 4-col upper-register smrow bloom bridges; <15% unbridged smrow sat NaNs."""
+    """8% 4-col upper-register smrow bloom bridges cleanly; non-consecutive CR smrow hits NaN."""
     n_cad = 100
     ny, nx = 44, 15
     col0_1based = 210
@@ -189,16 +189,16 @@ def test_sub20_percent_4col_stellar_smrow_bloom_and_transient_unbridged_smrow_sa
         sky_dark_level=75.0,
         seed=77,
     )
-    bloom_cads = np.r_[8:16, 48:56]  # 16% (>= 15% duty floor, < 20%)
-    trans_sm_cads = np.array([25, 26, 75], dtype=int)  # 3% (>= 2 cadences, < 15% -> transient!)
+    bloom_cads = np.array([10, 11, 12, 13, 50, 51, 52, 53], dtype=int)  # 8% < 20%
+    trans_sm_cads = np.array([25, 50, 75], dtype=int)  # 3 isolated non-consecutive CR hits
     trans_sm_col = 2  # Unbridged outer halo column
 
     sm_c0 = col0_1based - 1 - 44
     sm_path = next(bundle.ddir.glob("*-smrow-*-s_col.fits"))
     with fits.open(sm_path, mode="update", memmap=False) as sh:
-        # 4-column upper-register stellar bleed on 16% of cadences (clean off-target smrow)
+        # 4-column upper-register stellar bleed on 8% of cadences (clean off-target smrow)
         sh[1].data["SMROW_RAW"][bloom_cads, :, sm_c0 + 6 : sm_c0 + 10] = 15_000_000
-        # 3-cadence (< 15% duty) collateral smear saturation on unbridged col 2
+        # 3 isolated non-consecutive single-cadence collateral smear spikes on unbridged col 2
         sh[1].data["SMROW_RAW"][trans_sm_cads, :, sm_c0 + trans_sm_col] = 15_000_000
         sh.flush()
 
@@ -1037,3 +1037,191 @@ def test_alt_blf_smearver_v2_rejects_stale_cache_and_preserves_standard_blf(
         offline=True,
     )
     np.testing.assert_allclose(cal_alt_warm.flux.value, cal_ref.flux.value, rtol=1e-5)
+
+
+def test_variable_star_90pct_glare_slice_t_crossbar_and_vertical_bleed_taper(
+    tpf_builder,
+    tmp_path: Path,
+) -> None:
+    """3x variable star & T-crossbar never blank; 9/10 glare slice NaNs; 6-row bleed taper holds."""
+    # 1. Compact 16 x 9 stamp of a 3x eclipsing/pulsating bright star with zero exterior boundary
+    # saturation: interior saturated bleed grows from (3, 7, 3) rows in eclipse (25% of cadences)
+    # to (9, 14, 11) rows out of eclipse (+21 pixels > 20% of stamp!) across cols 3..5.
+    n_var, ny_v, nx_v = 40, 16, 9
+    b_var = tpf_builder(
+        tmp_path / "var_star_compact",
+        col0_1based=210,
+        row0_1based=900,
+        nx=nx_v,
+        ny=ny_v,
+        n_cadences=n_var,
+        bleed_in_smrow=False,
+        include_bleed=False,
+        flag_bad_cadence=False,
+        noise_sigma=0.8,
+        sky_dark_level=60.0,
+        seed=301,
+    )
+    eclipse_cads = np.arange(0, 10, dtype=int)   # 25% eclipse minimum
+    bright_cads = np.arange(10, 40, dtype=int)   # 75% out-of-eclipse maximum
+    with fits.open(b_var.tpf_path, mode="update", memmap=False) as hdul:
+        raw_v = hdul[1].data["RAW_CNTS"].copy()
+        # Scale unsaturated PSF wings by 3x out of eclipse
+        raw_v[bright_cads] = (
+            209700
+            + np.maximum(raw_v[bright_cads].astype(np.int64) - 209700, 0) * 3
+        ).astype(raw_v.dtype)
+        # Eclipse minimum bleed: cols (3, 4, 5) have (3, 7, 3) saturated rows
+        raw_v[eclipse_cads, 7:10, 3] = 15_000_000
+        raw_v[eclipse_cads, 5:12, 4] = 15_000_000
+        raw_v[eclipse_cads, 7:10, 5] = 15_000_000
+        # Out-of-eclipse bleed: cols (3, 4, 5) expand to (9, 14, 11) saturated rows (+21 px!)
+        raw_v[bright_cads, 4:13, 3] = 15_000_000
+        raw_v[bright_cads, 1:15, 4] = 15_000_000
+        raw_v[bright_cads, 3:14, 5] = 15_000_000
+        hdul[1].data["RAW_CNTS"] = raw_v
+        hdul.flush()
+
+    cal_var = recalibrate_tpf(
+        b_var.tpf_path,
+        ddir=b_var.ddir,
+        cache_dir=tmp_path / "c_var",
+        smear="automatic",
+        offline=True,
+    )
+    # Zero cadences blanked to NaN on either recalibrate_tpf or desmear_calibrated_cutout!
+    assert np.all(np.isfinite(cal_var.hdu[1].data["FLUX"]))
+    assert np.all(np.isfinite(read_smear_err(cal_var, apply_quality_mask=False)))
+    desm_var = desmear_calibrated_cutout(cal_var)
+    assert np.all(np.isfinite(desm_var.hdu[1].data["FLUX"]))
+    assert float(np.median(cal_var.hdu[1].data["FLUX"][bright_cads, 0, 1])) > 1.5 * float(
+        np.median(cal_var.hdu[1].data["FLUX"][eclipse_cads, 0, 1])
+    )
+
+    # 2. Sub-sector 10-cadence perigee slice where 9/10 (90% >= 80%) cadences carry 60%-height
+    # partial glare while smrow at row 2059 is completely unsaturated!
+    b_slice = tpf_builder(
+        tmp_path / "slice_90pct_glare",
+        col0_1based=210,
+        row0_1based=200,
+        nx=11,
+        ny=50,
+        n_cadences=10,
+        bleed_in_smrow=False,
+        include_bleed=True,
+        flag_bad_cadence=False,
+        noise_sigma=1.0,
+        sky_dark_level=75.0,
+        seed=302,
+    )
+    with fits.open(b_slice.tpf_path, mode="update", memmap=False) as hdul:
+        # Cadences 1..9 (9 of 10 = 90%) have 60%-height (30/50 rows < 75%) partial glare;
+        # cadence 0 is the single clean baseline cadence.
+        hdul[1].data["RAW_CNTS"][1:, :30, :] = 15_000_000
+        hdul.flush()
+
+    cal_90 = recalibrate_tpf(
+        b_slice.tpf_path,
+        ddir=b_slice.ddir,
+        cache_dir=tmp_path / "c_90",
+        smear="standard",
+        offline=True,
+    )
+    assert np.all(np.isnan(cal_90.hdu[1].data["FLUX"][1:]))
+    assert np.all(np.isnan(read_smear_err(cal_90, apply_quality_mask=False)[1:]))
+    assert np.all(np.isfinite(cal_90.hdu[1].data["FLUX"][0]))
+    assert int(np.sum(read_pixel_quality(cal_90) == 0)) > 450
+
+    # 3. T-shaped sparse aperture with interior crossbar-waist wing saturation on shaft-edge
+    # columns 6 & 14 (where adjacent wing columns 5 & 15 are finite and unsaturated) -> 0 false
+    # glare alarms!
+    ny_t, nx_t = 60, 21
+    t_corner = np.zeros((ny_t, nx_t), dtype=bool)
+    t_corner[:22, :6] = True
+    t_corner[37:, :6] = True
+    t_corner[:22, 15:] = True
+    t_corner[37:, 15:] = True
+    b_t = tpf_builder(
+        tmp_path / "t_crossbar_interior",
+        col0_1based=210,
+        row0_1based=1989,
+        nx=nx_t,
+        ny=ny_t,
+        n_cadences=16,
+        bleed_in_smrow=True,
+        include_bleed=False,
+        flag_bad_cadence=False,
+        noise_sigma=0.8,
+        sky_dark_level=70.0,
+        seed=303,
+    )
+    with fits.open(b_t.tpf_path, mode="update", memmap=False) as hdul:
+        raw_t = hdul[1].data["RAW_CNTS"].copy()
+        raw_t[:, 15:46, 10] = 15_000_000
+        # On cadences 4..7, inject 6 saturated PSF-wing rows INSIDE the crossbar waist (26..31)
+        # on shaft-edge cols 6 and 14 (adjacent cols 5 and 15 are finite on rows 22..36!).
+        raw_t[4:8, 26:32, 6] = 15_000_000
+        raw_t[4:8, 26:32, 14] = 15_000_000
+        raw_t[:, t_corner] = -1
+        hdul[1].data["RAW_CNTS"] = raw_t
+        hdul.flush()
+
+    cal_tw = recalibrate_tpf(
+        b_t.tpf_path,
+        ddir=b_t.ddir,
+        cache_dir=tmp_path / "c_tw",
+        smear="alternate",
+        offline=True,
+    )
+    # Cadences 4..7 must NOT be falsely blanked as wide-field glare!
+    assert np.all(np.isfinite(cal_tw.hdu[1].data["FLUX"][:, 28, 0]))
+    assert np.all(np.isfinite(read_smear_err(cal_tw, apply_quality_mask=False)))
+
+    # 4. 6-row vertical bleed-tip duty-cycle taper (14%, 11%, 8%, 5%, 3%, 2% along core col 5)
+    # must propagate 1D vertically into SAT_BLEED (zero peak-flux NaN dropouts!), while a 3%
+    # lateral hit on adjacent halo col 4 stays out of permanent SAT_BLEED.
+    b_taper = tpf_builder(
+        tmp_path / "bleed_tip_taper",
+        col0_1based=210,
+        row0_1based=300,
+        nx=11,
+        ny=40,
+        n_cadences=100,
+        bleed_in_smrow=False,
+        include_bleed=False,
+        flag_bad_cadence=False,
+        noise_sigma=0.8,
+        sky_dark_level=65.0,
+        seed=304,
+    )
+    taper_duties = (14, 11, 8, 5, 3, 2)  # rows 19, 18, 17, 16, 15, 14 below core 20..30
+    with fits.open(b_taper.tpf_path, mode="update", memmap=False) as hdul:
+        raw_tp = hdul[1].data["RAW_CNTS"].copy()
+        raw_tp[:, 20:31, 5] = 15_000_000  # 100% persistent core seed on col 5 rows 20..30
+        for offset, n_hit in enumerate(taper_duties, start=1):
+            raw_tp[:n_hit, 20 - offset, 5] = 15_000_000
+        # Disconnected 2-cadence vertical spike at row 5 of col 5 (separated by unsaturated gap)
+        raw_tp[[70, 71], 5, 5] = 15_000_000
+        # 3-cadence (3% < 5%) lateral spike on col 4 adjacent to core row 25
+        raw_tp[[80, 81, 82], 25, 4] = 15_000_000
+        hdul[1].data["RAW_CNTS"] = raw_tp
+        hdul.flush()
+
+    cal_tp = recalibrate_tpf(
+        b_taper.tpf_path,
+        ddir=b_taper.ddir,
+        cache_dir=tmp_path / "c_taper",
+        smear="standard",
+        offline=True,
+    )
+    pq_tp = read_pixel_quality(cal_tp)
+    sat_tp = (pq_tp & int(PixelQuality.SAT_BLEED)) != 0
+    # Full 6-row vertical taper (rows 14..19) + 1-row vertical dilation (row 13) + downstream
+    # LDE neighbour col 6 (rows 14..30) are all flagged SAT_BLEED, with ZERO NaNs on cads 0..13!
+    assert np.all(sat_tp[13:32, 5])
+    assert np.all(sat_tp[14:31, 6])
+    assert np.all(np.isfinite(cal_tp.hdu[1].data["FLUX"][:14, 14:31, 5]))
+    assert np.all(np.isfinite(cal_tp.hdu[1].data["FLUX"][:14, 14:31, 6]))
+    # Disconnected row 5 of col 5 AND 3% lateral pixel (25, 4) are NOT flooded into SAT_BLEED!
+    assert not sat_tp[5, 5]
+    assert not sat_tp[25, 4]
