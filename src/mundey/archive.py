@@ -25,7 +25,33 @@ from ._contract import atomic_publish, atomic_temp_path, make_atomic_tmp_path, r
 
 S3_TESS_PUBLIC_ROOT: str = "stpubdata/tess/public"
 DEFAULT_CHUNK_ROWS: int = 4096
-ALT_SMEAR_CACHE_VERSION: int = 3
+# Version of the algorithm that produced each ``-blf.fits`` cache. Readers reject any cache
+# stamped with a lower number (or none) and rebuild it, so bump the number whenever a change
+# alters the cached values:
+#   BLF_CACHE_VERSION: every cache type (tvcol 1D black, standard and alternate smrow).
+#     3: 20-second sparse collateral and the masked-Legendre 1D black (PR 14), which altered
+#        cached values without a bump of the old version 2.
+#   ALT_SMEAR_CACHE_VERSION: alternate-smear caches only (``SMEARVER``).
+#     4: intermittently saturating pixels are masked on every cadence, which changes the
+#        anchors and flank estimates the alternate smear is built from.
+#     5: caches carry the column-selection policy (``SMEARSEL``) and the per-column smear record
+#        (``ALT_COLS`` extension); ``smear="alternate_collateral"`` estimates only columns whose
+#        collateral smear is itself saturated.
+BLF_CACHE_VERSION: int = 3
+ALT_SMEAR_CACHE_VERSION: int = 5
+
+# Columns of the per-output ``ALT_COLS`` extension (one row per output column, 512 rows):
+# (name, FITS format, unit).
+ALT_COLS_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ("SMEARSRC", "I", ""),
+    ("SMEAR_USED", "E", "e-/s"),
+    ("SMEAR_COLLAT", "E", "e-/s"),
+    ("SMEAR_PED", "E", "e-/s"),
+    ("SMEAR_CHK", "E", "e-/s"),
+    ("SMEAR_CHKRMS", "E", "e-/s"),
+    ("ANCH_L", "J", ""),
+    ("ANCH_R", "J", ""),
+)
 CadenceKind = Literal["2min", "20s"]
 
 
@@ -795,7 +821,7 @@ def write_onedblack_blf(
         )
 
     hdu1 = fits.BinTableHDU.from_columns(fits.ColDefs(cols), name="1DBLACK")
-    hdu1.header["BLFVER"] = (2, "Mundey -blf cache schema version")
+    hdu1.header["BLFVER"] = (BLF_CACHE_VERSION, "Mundey -blf cache algorithm version")
     if n_eff is not None:
         hdu1.header["NEFF"] = (float(n_eff), "Effective co-added frames")
     return _write_blf_hdul(dst_path, fits.HDUList([fits.PrimaryHDU(), hdu1]), stage_dir=stage_dir)
@@ -820,8 +846,14 @@ def write_smear_blf(
     time_unit: str = "BJD - 2457000, days",
     stage_dir: Path | None = None,
     smear_ped: float | None = None,
+    bleed_selection: str | None = None,
+    alt_cols: dict[str, np.ndarray] | None = None,
 ) -> Path:
     """Atomically write a ``smrow-...-blf.fits`` cache with ``CADENCENO`` (``'J'``).
+
+    ``bleed_selection`` (alternate mode only) is stored as ``SMEARSEL``: which columns were
+    estimated (``"legacy"`` or ``"collateral"``). ``alt_cols`` maps the ``ALT_COLS_FIELDS`` names
+    to per-output-column arrays and is written as the ``ALT_COLS`` extension.
 
     ``smear_ped`` (alternate mode only) is stored as ``SMEARPED``, the static flank-clamp smear
     pedestal systematic in e-/s, so a warm cache restores it without recomputing the smear.
@@ -860,13 +892,15 @@ def write_smear_blf(
         )
 
     hdu1 = fits.BinTableHDU.from_columns(fits.ColDefs(cols), name="SMEAR")
-    hdu1.header["BLFVER"] = (2, "Mundey -blf cache schema version")
+    hdu1.header["BLFVER"] = (BLF_CACHE_VERSION, "Mundey -blf cache algorithm version")
     hdu1.header["SMEARMOD"] = (smear_mode, "Mundey smear estimation mode")
     if smear_mode == "alternate":
         hdu1.header["SMEARVER"] = (
             ALT_SMEAR_CACHE_VERSION,
             "Alternate smear & glare algorithm version",
         )
+        if bleed_selection is not None:
+            hdu1.header["SMEARSEL"] = (str(bleed_selection), "Columns estimated: legacy|collateral")
         if smear_ped is not None:
             hdu1.header["SMEARPED"] = (
                 round(float(smear_ped), 4),
@@ -903,4 +937,10 @@ def write_smear_blf(
         hdu_list.append(
             fits.ImageHDU(data=np.asarray(unresolved_cols, dtype=np.uint8), name="ALT_UNRES")
         )
+    if alt_cols is not None:
+        cols_tbl = [
+            fits.Column(name=name, format=fmt, unit=unit or None, array=np.asarray(alt_cols[name]))
+            for name, fmt, unit in ALT_COLS_FIELDS
+        ]
+        hdu_list.append(fits.BinTableHDU.from_columns(fits.ColDefs(cols_tbl), name="ALT_COLS"))
     return _write_blf_hdul(dst_path, fits.HDUList(hdu_list), stage_dir=stage_dir)

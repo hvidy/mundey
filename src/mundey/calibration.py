@@ -44,7 +44,9 @@ from ._contract import (
 )
 from ._precision import in_float64
 from .archive import (
+    ALT_COLS_FIELDS,
     ALT_SMEAR_CACHE_VERSION,
+    BLF_CACHE_VERSION,
     DEFAULT_CHUNK_ROWS,
     CadenceKind,
     CollateralSpec,
@@ -61,8 +63,11 @@ from .archive import (
     write_smear_blf,
 )
 from .smear import (
+    SMEAR_SRC_NONE,
     TESS_PARALLEL_SHIFTS,
     AlternateSmearConfig,
+    BleedSelection,
+    SmearColumnRecord,
     _build_clean_rows_2d,
     _detect_bloom_columns,  # noqa: F401
     _dilate_vertical_bool,
@@ -72,13 +77,32 @@ from .smear import (
     _select_bucket,
     _solve_huber_smear_location,  # noqa: F401
     _unit_normal_median_variance,
+    build_smear_column_record,
+    select_contaminated_columns,
 )
 
 _MISSING = object()
 
 CadenceMatchMode = Literal["cadenceno", "positional"]
 MissingCadenceMode = Literal["nan", "error"]
-SmearMode = Literal["automatic", "standard", "alternate"]
+SmearMode = Literal["automatic", "standard", "alternate", "alternate_collateral"]
+_SMEAR_MODES: tuple[str, ...] = ("automatic", "standard", "alternate", "alternate_collateral")
+
+# Which columns the alternate estimator replaces when ``smear="automatic"`` resolves to it.
+# ``smear="alternate"`` is always "legacy" and ``smear="alternate_collateral"`` is always
+# "collateral" (see ``mundey.smear.select_contaminated_columns``). Changing the default for
+# automatic mode is this one line.
+AUTOMATIC_BLEED_SELECTION: BleedSelection = "legacy"
+
+
+def _bleed_selection_for(smear: str) -> BleedSelection:
+    """Column-selection policy implied by the user-facing ``smear`` mode."""
+    if smear == "alternate_collateral":
+        return "collateral"
+    if smear == "alternate":
+        return "legacy"
+    return AUTOMATIC_BLEED_SELECTION
+
 
 OUTPUT_ORDER: tuple[str, str, str, str] = ("A", "B", "C", "D")
 OUTPUT_BOUNDS_0BASED: dict[str, tuple[int, int, int, int]] = {
@@ -1541,6 +1565,17 @@ def _calibrate_smrow_raw_to_standard_blf(
     )
 
 
+def _cache_version_is_current(hdr: fits.Header, key: str, minimum: int) -> bool:
+    """True if integer card ``key`` is present, not a bool, and at least ``minimum``."""
+    raw = hdr.get(key, 0)
+    if isinstance(raw, bool | np.bool_):
+        return False
+    try:
+        return int(raw) >= minimum
+    except (TypeError, ValueError):
+        return False
+
+
 def _smear_cache_matches_cutout(
     hdr: fits.Header,
     smear_mode: str,
@@ -1548,7 +1583,11 @@ def _smear_cache_matches_cutout(
     *,
     cadence_match: str = "cadenceno",
     source_mask_digest: str = "NONE",
+    bleed_selection: str | None = None,
 ) -> bool:
+    # Every cache type, standard or alternate, must come from the current algorithm.
+    if not _cache_version_is_current(hdr, "BLFVER", BLF_CACHE_VERSION):
+        return False
     if "SMEARMOD" in hdr and str(hdr["SMEARMOD"]).strip() != smear_mode:
         return False
     if str(hdr.get("CADMATCH", "")).strip() != str(cadence_match):
@@ -1561,13 +1600,9 @@ def _smear_cache_matches_cutout(
     if smear_mode == "alternate":
         if str(hdr.get("SMEARMOD", "")).strip() != "alternate" or cutout_bounds is None:
             return False
-        raw_ver = hdr.get("SMEARVER", 0)
-        if isinstance(raw_ver, bool | np.bool_):
+        if not _cache_version_is_current(hdr, "SMEARVER", ALT_SMEAR_CACHE_VERSION):
             return False
-        try:
-            if int(raw_ver) < ALT_SMEAR_CACHE_VERSION:
-                return False
-        except (TypeError, ValueError):
+        if bleed_selection is not None and str(hdr.get("SMEARSEL", "")).strip() != bleed_selection:
             return False
         for key, val in zip(("CRVAL1P", "CUTNX", "CRVAL2P", "CUTNY"), cutout_bounds, strict=True):
             if key not in hdr or int(hdr[key]) != int(val):
@@ -1582,7 +1617,11 @@ def _find_valid_tvcol_blf(
         spec, kind="tvcol", smear_mode="standard", ddir=ddir, cache_dir=cache_dir
     ):
         with contextlib.suppress(OSError), fits.open(cand, memmap=True) as hdul:
-            if len(hdul) >= 2 and "1DBLACK" in (hdul[1].columns.names or ()):
+            if (
+                len(hdul) >= 2
+                and "1DBLACK" in (hdul[1].columns.names or ())
+                and _cache_version_is_current(hdul[1].header, "BLFVER", BLF_CACHE_VERSION)
+            ):
                 return cand
     return None
 
@@ -1598,6 +1637,7 @@ def _find_valid_smrow_blf(
     required_cadenceno: np.ndarray | None = None,
     cadence_match: CadenceMatchMode = "cadenceno",
     source_mask_digest: str = "NONE",
+    bleed_selection: str | None = None,
 ) -> Path | None:
     req_cad = (
         np.asarray(required_cadenceno, dtype=np.int64) if required_cadenceno is not None else None
@@ -1614,9 +1654,10 @@ def _find_valid_smrow_blf(
                 cutout_bounds,
                 cadence_match=cadence_match,
                 source_mask_digest=source_mask_digest,
+                bleed_selection=bleed_selection,
             ):
                 continue
-            if require_alt_unres and "ALT_UNRES" not in hdul:
+            if require_alt_unres and ("ALT_UNRES" not in hdul or "ALT_COLS" not in hdul):
                 continue
             if req_cad is not None:
                 if "CADENCENO" not in (hdul[1].columns.names or ()):
@@ -1640,6 +1681,7 @@ def _alt_blf_has_more_cadences(
     *,
     cadence_match: CadenceMatchMode = "cadenceno",
     source_mask_digest: str = "NONE",
+    bleed_selection: str | None = None,
 ) -> bool:
     if not path.is_file():
         return False
@@ -1655,6 +1697,7 @@ def _alt_blf_has_more_cadences(
                 cutout_bounds,
                 cadence_match=cadence_match,
                 source_mask_digest=source_mask_digest,
+                bleed_selection=bleed_selection,
             )
         ):
             return len(hdul[1].data["CADENCENO"]) > n_new
@@ -1911,6 +1954,10 @@ class _CalibrationContext:
     # Per-column static flank-clamp smear pedestal systematic [e-/s], set by the cold alternate
     # pass or restored from ``-alt-`` cache headers; ``None`` until an alternate smear is known.
     smear_ped_rate_cols: np.ndarray | None = None
+    # Column-selection policy of the alternate estimator in this run, and the per-column record
+    # of the smear actually used (set by the cold pass or restored from the ``-alt-`` caches).
+    bleed_selection: BleedSelection = "legacy"
+    smear_record: SmearColumnRecord | None = None
 
 
 def _max_smear_ped(ped_cols: np.ndarray | None) -> float:
@@ -2103,6 +2150,47 @@ def _output_slice_bounds(ctx: _CalibrationContext, out: str) -> tuple[int, int, 
     return c0_loc, c1_loc, sm_c0, sm_c0 + (c1_loc - c0_loc)
 
 
+def _empty_record_arrays(n: int) -> dict[str, np.ndarray]:
+    """Blank per-column record arrays keyed by ``ALT_COLS_FIELDS`` name, ``n`` columns long."""
+    out: dict[str, np.ndarray] = {}
+    for name, fmt, _ in ALT_COLS_FIELDS:
+        if fmt == "I":
+            out[name] = np.full(n, SMEAR_SRC_NONE, dtype=np.int16)
+        elif fmt == "J":
+            out[name] = np.full(n, -1, dtype=np.int32)
+        else:
+            out[name] = np.full(n, np.nan, dtype=np.float32)
+    return out
+
+
+def _record_from_arrays(arrays: dict[str, np.ndarray]) -> SmearColumnRecord:
+    """Rebuild a :class:`SmearColumnRecord` from ``ALT_COLS_FIELDS``-keyed arrays."""
+    return SmearColumnRecord(
+        source=arrays["SMEARSRC"].astype(np.int8),
+        used=arrays["SMEAR_USED"],
+        collateral=arrays["SMEAR_COLLAT"],
+        pedestal=arrays["SMEAR_PED"],
+        check=arrays["SMEAR_CHK"],
+        check_rms=arrays["SMEAR_CHKRMS"],
+        anchor_left=arrays["ANCH_L"],
+        anchor_right=arrays["ANCH_R"],
+    )
+
+
+def _record_to_arrays(rec: SmearColumnRecord) -> dict[str, np.ndarray]:
+    """Inverse of :func:`_record_from_arrays`."""
+    return {
+        "SMEARSRC": rec.source.astype(np.int16),
+        "SMEAR_USED": rec.used,
+        "SMEAR_COLLAT": rec.collateral,
+        "SMEAR_PED": rec.pedestal,
+        "SMEAR_CHK": rec.check,
+        "SMEAR_CHKRMS": rec.check_rms,
+        "ANCH_L": rec.anchor_left,
+        "ANCH_R": rec.anchor_right,
+    }
+
+
 def _try_load_alt_caches(
     ctx: _CalibrationContext,
     *,
@@ -2124,6 +2212,7 @@ def _try_load_alt_caches(
             required_cadenceno=ctx.tpf_cad,
             cadence_match=cadence_match,
             source_mask_digest=ctx.srcmask_digest,
+            bleed_selection=ctx.bleed_selection,
         )
         if found is None:
             empty = np.empty((0, 0), dtype=np.float64)
@@ -2135,7 +2224,7 @@ def _try_load_alt_caches(
     err_stamp = np.full((ctx.n_tpf, ctx.nx), np.nan, dtype=np.float64)
     unres_cols = np.zeros(ctx.nx, dtype=bool)
     alt_all_matched = np.ones(ctx.n_tpf, dtype=bool)
-    ped_cols = np.zeros(ctx.nx, dtype=np.float64)
+    rec_arrays = _empty_record_arrays(ctx.nx)
 
     for out in ctx.unique_outputs:
         c0, c1, sm_c0, sm_c1 = _output_slice_bounds(ctx, out)
@@ -2166,10 +2255,14 @@ def _try_load_alt_caches(
                 alt_matched[:, None], alt_err_512[:, sm_c0:sm_c1], np.nan
             )
             unres_cols[c0:c1] = np.asarray(alt_hdul["ALT_UNRES"].data, dtype=bool)[sm_c0:sm_c1]
-            with contextlib.suppress(TypeError, ValueError):
-                ped_cols[c0:c1] = float(alt_hdu1.header.get("SMEARPED", 0.0))
+            cols_tbl = alt_hdul["ALT_COLS"].data
+            for name, _, _ in ALT_COLS_FIELDS:
+                rec_arrays[name][c0:c1] = np.asarray(cols_tbl[name])[sm_c0:sm_c1]
 
-    ctx.smear_ped_rate_cols = ped_cols
+    ctx.smear_record = _record_from_arrays(rec_arrays)
+    ctx.smear_ped_rate_cols = np.where(
+        np.isfinite(rec_arrays["SMEAR_PED"]), rec_arrays["SMEAR_PED"], 0.0
+    ).astype(np.float64)
     return True, sm_stamp, err_stamp, unres_cols, alt_all_matched
 
 
@@ -2559,13 +2652,32 @@ def _refine_wide_glare_cadences(
     return glare | bdy_wedge_3col | bdy_wedge_2col | both_bdy_ramp | horiz_tb_glare
 
 
+# A pixel that saturates on at least this many kept (quality-passing, non-glare) cadences is
+# masked on every cadence. Saturation happens on the star's brightest or worst-pointed cadences,
+# so masking it only when it happens would remove the pixel exactly when the star is bright and
+# bias a fixed-weight light curve. Three is the smallest count that a cosmic ray cannot fake:
+# a ray must deposit a near-full-well charge to saturate a pixel, which is rare per pixel and
+# cadence (p << 1e-3), so three independent coincidences (~p**3) on one pixel are negligible
+# over a sector. The same number is the run length the collateral rule already requires.
+MIN_SAT_CADENCES_STATIC_MASK: int = 3
+
+
 def _recurrent_connected_raw_sat_2d(
     sat_count_2d: np.ndarray, fin_count_2d: np.ndarray
 ) -> np.ndarray:
-    """Build 2D stellar bleed core mask from >=15% seeds, 1D vertical spill, & >=5% 1-px flank."""
+    """Build the static 2D stellar bleed core mask (``PixelQuality.SAT_BLEED`` before dilation).
+
+    Seeds are pixels saturated on >= 15% of kept cadences, on at least
+    ``MIN_SAT_CADENCES_STATIC_MASK`` kept cadences (intermittent saturation, masked on every
+    cadence so the mask never depends on the flux), or on any cadence of a tiny (<= 2 cadence)
+    slice. Seeds grow by 1D vertical spill and a >= 5% one-pixel flank. Counts must be taken
+    over kept non-glare cadences only, so whole-frame glare never makes pixels permanent.
+    """
     min_rec = np.maximum(2, np.ceil(0.15 * fin_count_2d)).astype(np.int64)
-    recurrent = (sat_count_2d >= min_rec) | (
-        (fin_count_2d > 0) & (fin_count_2d <= 2) & (sat_count_2d >= 1)
+    recurrent = (
+        (sat_count_2d >= min_rec)
+        | (sat_count_2d >= MIN_SAT_CADENCES_STATIC_MASK)
+        | ((fin_count_2d > 0) & (fin_count_2d <= 2) & (sat_count_2d >= 1))
     )
     if not np.any(recurrent):
         return recurrent
@@ -2640,7 +2752,7 @@ def _build_transient_sci_mask_chunk(
     col_outputs: tuple[str, ...],
     wide_glare_c: np.ndarray,
 ) -> np.ndarray:
-    """Dilate non-persistent science saturation by ±1 row & LDE neighbour, plus wide glare."""
+    """Dilate the rare (< MIN_SAT_CADENCES_STATIC_MASK) saturation hits per cadence, plus glare."""
     non_pers = sat_fin_c & (~raw_sat_2d)[None, :, :]
     dilated = _dilate_sat_bleed_3d(non_pers, col_outputs)
     if np.any(wide_glare_c):
@@ -3157,6 +3269,10 @@ def _persist_alt_caches(
         alt_err_512[:, sm_c0:sm_c1] = m_err_stamp[:, c0:c1]
         alt_unres_512 = np.zeros(512, dtype=bool)
         alt_unres_512[sm_c0:sm_c1] = unresolved_cols[c0:c1]
+        alt_cols_512 = _empty_record_arrays(512)
+        if ctx.smear_record is not None:
+            for name, arr in _record_to_arrays(ctx.smear_record).items():
+                alt_cols_512[name][sm_c0:sm_c1] = arr[c0:c1]
 
         spec = CollateralSpec(
             ctx.sector, ctx.camera, ctx.ccd, out, ctx.cadence_kind, ctx.tpf_parts, ctx.ticid
@@ -3179,6 +3295,7 @@ def _persist_alt_caches(
             len(ctx.tpf_cad),
             cadence_match=cadence_match,
             source_mask_digest=ctx.srcmask_digest,
+            bleed_selection=ctx.bleed_selection,
         ):
             continue
         try:
@@ -3199,6 +3316,8 @@ def _persist_alt_caches(
                 smear_ped=_max_smear_ped(
                     ctx.smear_ped_rate_cols[c0:c1] if ctx.smear_ped_rate_cols is not None else None
                 ),
+                bleed_selection=ctx.bleed_selection,
+                alt_cols=alt_cols_512,
             )
         except OSError as exc:
             if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
@@ -3209,6 +3328,25 @@ def _persist_alt_caches(
                 )
             else:
                 raise
+
+
+# Standard TESS per-cadence QUALITY bit 13 ("Scattered Light Exclude", value 4096). Glare frames
+# are blanked to NaN across the whole stamp, so say why in the same column SPOC uses for it.
+# The default lightkurve bitmask leaves this bit alone; "hard" and "hardest" drop the cadences.
+SCATTERED_LIGHT_QUALITY_BIT: int = 4096
+
+
+def flag_glare_cadences(hdu1: fits.BinTableHDU, glare_cad: np.ndarray | None) -> int:
+    """OR ``SCATTERED_LIGHT_QUALITY_BIT`` into ``QUALITY`` on glare-blanked cadences.
+
+    Returns the number of cadences flagged. Does nothing if the table has no ``QUALITY`` column.
+    """
+    if glare_cad is None or not np.any(glare_cad) or "QUALITY" not in (hdu1.data.names or ()):
+        return 0
+    quality = np.asarray(hdu1.data["QUALITY"])
+    quality[glare_cad] |= quality.dtype.type(SCATTERED_LIGHT_QUALITY_BIT)
+    hdu1.data["QUALITY"] = quality
+    return int(np.sum(glare_cad))
 
 
 def _write_calibrated_chunk(
@@ -3236,6 +3374,32 @@ def _write_calibrated_chunk(
         hdu1.data["FLUX_ERR"][t0:t1] = cal_flux_err.astype(np.float32)
 
 
+SMEAR_COLS_EXTNAME: str = "SMEAR_COLS"
+
+
+def write_smear_columns_extension(
+    hdul: fits.HDUList, record: SmearColumnRecord, cols_1based: np.ndarray
+) -> None:
+    """Write (or replace) the ``SMEAR_COLS`` extension: one row per stamp column.
+
+    ``SMEARSRC`` is 0 collateral, 1 alternate (science-frame estimate), 2 unresolved (fallback
+    value, also flagged in ``PIXEL_QUALITY``), -1 no data. ``SMEAR_USED`` and ``SMEAR_COLLAT``
+    are the sector-median smear used and measured collateral smear [e-/s]; ``SMEAR_PED`` the
+    static flank-clamp pedestal RMS [e-/s]; ``SMEAR_CHK`` / ``SMEAR_CHKRMS`` the median and
+    scatter of the far-row consistency check (independent estimate minus smear used) [e-/s];
+    ``ANCH_L`` / ``ANCH_R`` the nearest anchor CCD columns of an estimated column.
+    """
+    arrays = _record_to_arrays(record)
+    cols = [fits.Column(name="COLUMN", format="J", array=np.asarray(cols_1based, dtype=np.int32))]
+    for name, fmt, unit in ALT_COLS_FIELDS:
+        cols.append(fits.Column(name=name, format=fmt, unit=unit or None, array=arrays[name]))
+    ext = fits.BinTableHDU.from_columns(fits.ColDefs(cols), name=SMEAR_COLS_EXTNAME)
+    if SMEAR_COLS_EXTNAME in hdul:
+        hdul[SMEAR_COLS_EXTNAME] = ext
+    else:
+        hdul.append(ext)
+
+
 def _finalize_calibrated_hdulist(
     ctx: _CalibrationContext,
     *,
@@ -3245,8 +3409,10 @@ def _finalize_calibrated_hdulist(
     cadence_match: CadenceMatchMode,
     n_missing: int,
     target_obj: Any,
+    glare_cad: np.ndarray | None = None,
 ) -> None:
     hdul = ctx.hdul
+    flag_glare_cadences(hdul[1], glare_cad)
     col_names = hdul[1].data.names or ()
     if "FLUX_BKG" in col_names:
         hdul[1].data["FLUX_BKG"] = np.float32(0.0)
@@ -3267,6 +3433,9 @@ def _finalize_calibrated_hdulist(
             round(_max_smear_ped(ctx.smear_ped_rate_cols), 4),
             "Static flank-clamp smear pedestal sys [e-/s]",
         )
+        hdul[0].header["SMEARSEL"] = (ctx.bleed_selection, "Columns estimated: legacy|collateral")
+        if ctx.smear_record is not None:
+            write_smear_columns_extension(hdul, ctx.smear_record, ctx.cols_1based)
     if target_obj is not None:
         meta_dict = getattr(getattr(target_obj, "meta", None), "_dict", None)
         if isinstance(meta_dict, dict):
@@ -3434,11 +3603,22 @@ def _run_cold_alternate_pass(
         row0_1based=ctx.row0_1based,
         row_smear_weight=_frame_transfer_row_weight(ctx.hdul[0].header, ctx.hdul[1].header),
         saturation_limit=float(np.mean(max_e_per_frame_list)) if max_e_per_frame_list else None,
+        bleed_selection=ctx.bleed_selection,
     )
-    c_bleed_mask = np.any(raw_sat_2d, axis=0) | collat_sm_sat_cols | col_has_bloom
+    c_bleed_mask = select_contaminated_columns(
+        sci_sat_cols=np.any(raw_sat_2d, axis=0),
+        collat_sm_sat_cols=collat_sm_sat_cols,
+        bloom_cols=col_has_bloom,
+        config=alt_cfg,
+    )
     # Static flank-clamp pedestal RMS per column [e-/frame]; chunk-wise sector medians merge by max.
     ped_rms = np.zeros(ctx.nx, dtype=np.float64)
     chunk_ped = np.zeros(ctx.nx, dtype=np.float64)
+    # Per-column record inputs: far-row consistency check [e-/frame] and nearest anchor columns.
+    check_all = np.full((ctx.n_tpf, ctx.nx), np.nan, dtype=np.float64)
+    anchors_all = np.full((ctx.nx, 2), -1, dtype=np.int64)
+    chunk_anchors = np.full((ctx.nx, 2), -1, dtype=np.int64)
+    good_clean = good_cad & (~wide_glare_cad)
 
     if single_chunk_cache is not None:
         e_all, sig_all, sat_all = single_chunk_cache
@@ -3465,8 +3645,24 @@ def _run_cold_alternate_pass(
             finite_mask_2d=any_finite_2d,
             collat_sm_sat_2d=collat_sm_sat_2d,
             pedestal_rms_out=ped_rms,
+            consistency_out=check_all,
+            anchors_out=anchors_all,
         )
         ctx.smear_ped_rate_cols = ped_rms / smear_rate_denom[0]
+        ctx.smear_record = build_smear_column_record(
+            m_used=m_hat_stamp,
+            collat=collat_smear_stamp,
+            c_bleed_mask=c_bleed_mask,
+            unresolved_cols=unresolved_cols,
+            cad_fin=np.any(np.isfinite(e_masked), axis=1),
+            good_cad=good_clean,
+            col_has_fin=any_finite_2d.any(axis=0),
+            pedestal_rate=ctx.smear_ped_rate_cols,
+            consistency=check_all,
+            anchors=anchors_all,
+            rate_denom=smear_rate_denom[0],
+            cols_1based=ctx.cols_1based,
+        )
         if np.any(wide_glare_cad):
             m_hat_stamp[wide_glare_cad, :] = np.nan
             m_err_stamp[wide_glare_cad, :] = np.nan
@@ -3530,8 +3726,11 @@ def _run_cold_alternate_pass(
             collat_sm_sat_2d=collat_sm_sat_2d[t0:t1],
             apply_unresolved_fallback=False,
             pedestal_rms_out=chunk_ped,
+            consistency_out=check_all[t0:t1],
+            anchors_out=chunk_anchors,
         )
         ped_rms = np.maximum(ped_rms, chunk_ped)
+        anchors_all = np.where(anchors_all < 0, chunk_anchors, anchors_all)
         if np.any(glare_c):
             mh_c[glare_c, :] = np.nan
             me_c[glare_c, :] = np.nan
@@ -3621,6 +3820,20 @@ def _run_cold_alternate_pass(
                 transient_mask_c=trans_c,
             )
 
+    ctx.smear_record = build_smear_column_record(
+        m_used=m_hat_stamp,
+        collat=collat_smear_stamp,
+        c_bleed_mask=c_bleed_mask,
+        unresolved_cols=unresolved_cols,
+        cad_fin=cad_fin_all,
+        good_cad=good_clean,
+        col_has_fin=any_finite_2d.any(axis=0),
+        pedestal_rate=ctx.smear_ped_rate_cols,
+        consistency=check_all,
+        anchors=anchors_all,
+        rate_denom=smear_rate_denom[0],
+        cols_1based=ctx.cols_1based,
+    )
     return m_hat_stamp, m_err_stamp, cal_smear_err, unresolved_cols
 
 
@@ -3642,7 +3855,8 @@ def _apply_fixed_smear_chunks(
     collat_smear_stamp: np.ndarray | None = None,
     collat_sm_sat_cols: np.ndarray | None = None,
     single_chunk_cache: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
-) -> tuple[np.ndarray, np.ndarray | None]:
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
+    """Apply a fixed smear; return ``(SMEAR_ERR, raw_sat_2d or None, wide_glare_cad)``."""
     cal_smear_err = m_err_stamp / smear_rate_denom
     if not np.all(combined_matched):
         cal_smear_err[~combined_matched] = np.nan
@@ -3685,7 +3899,7 @@ def _apply_fixed_smear_chunks(
                 matched_c=combined_matched[t0:t1],
                 transient_mask_c=trans_c,
             )
-        return cal_smear_err, raw_sat_2d_known
+        return cal_smear_err, raw_sat_2d_known, wide_glare_known
 
     eff_good = good_cad if good_cad is not None else combined_matched
     eff_cglare = (
@@ -3744,7 +3958,7 @@ def _apply_fixed_smear_chunks(
             matched_c=combined_matched,
             transient_mask_c=trans_c,
         )
-        return cal_smear_err, (raw_sat_2d if good_cad is not None else None)
+        return cal_smear_err, (raw_sat_2d if good_cad is not None else None), wide_glare_cad
 
     perim_all = _scan_col_perimeter_counts_chunks(ctx, out_params, combined_matched, chunk_rows)
     wide_glare_cad = _refine_wide_glare_cadences(perim_all, eff_cglare, eff_good)
@@ -3805,7 +4019,7 @@ def _apply_fixed_smear_chunks(
             transient_mask_c=trans_c,
         )
 
-    return cal_smear_err, (raw_sat_2d if good_cad is not None else None)
+    return cal_smear_err, (raw_sat_2d if good_cad is not None else None), wide_glare_cad
 
 
 def _recalibrate_hdulist_inplace(
@@ -3826,9 +4040,10 @@ def _recalibrate_hdulist_inplace(
     target_obj: Any = None,
 ) -> None:
     """Execute the chunked v2.0 calibration pipeline on ``hdul`` in place."""
-    if smear not in ("automatic", "standard", "alternate"):
+    if smear not in _SMEAR_MODES:
         raise ValueError(
-            f"Invalid smear mode {smear!r}; expected 'automatic', 'standard', or 'alternate'."
+            f"Invalid smear mode {smear!r}; expected 'automatic', 'standard', 'alternate', "
+            "or 'alternate_collateral'."
         )
     if cadence_match not in ("cadenceno", "positional"):
         raise ValueError(
@@ -3855,8 +4070,9 @@ def _recalibrate_hdulist_inplace(
     eff_smear: Literal["standard", "alternate"] = (
         ("alternate" if (ctx.y1_ccd0 + ctx.ny >= 2048) else "standard")
         if smear == "automatic"
-        else smear  # type: ignore[assignment]
+        else ("alternate" if smear == "alternate_collateral" else smear)  # type: ignore[assignment]
     )
+    ctx.bleed_selection = _bleed_selection_for(smear)
     if verbose:
         print(
             f"Recalibrating Sector {ctx.sector} Camera {ctx.camera} CCD {ctx.ccd} "
@@ -3921,7 +4137,7 @@ def _recalibrate_hdulist_inplace(
             if (all_outputs_have_alt_cache and alt_sm_stamp.size > 0)
             else collat.collat_glare_cad
         )
-        cal_smear_err, raw_sat_2d = _apply_fixed_smear_chunks(
+        cal_smear_err, raw_sat_2d, fixed_glare_cad = _apply_fixed_smear_chunks(
             ctx,
             collat.out_params,
             combined_matched,
@@ -3949,6 +4165,7 @@ def _recalibrate_hdulist_inplace(
             cadence_match=cadence_match,
             n_missing=n_missing,
             target_obj=target_obj,
+            glare_cad=fixed_glare_cad,
         )
         return
 
@@ -3996,7 +4213,7 @@ def _recalibrate_hdulist_inplace(
         m_err_stamp = alt_err_stamp if all_outputs_have_alt_cache else collat.collat_smear_err_stamp
         if all_outputs_have_alt_cache:
             pq_out[:, alt_unres_cols] |= np.uint16(PixelQuality.SMEAR_UNRESOLVED)
-        cal_smear_err, _ = _apply_fixed_smear_chunks(
+        cal_smear_err, _, _ = _apply_fixed_smear_chunks(
             ctx,
             collat.out_params,
             combined_matched,
@@ -4054,6 +4271,7 @@ def _recalibrate_hdulist_inplace(
         cadence_match=cadence_match,
         n_missing=n_missing,
         target_obj=target_obj,
+        glare_cad=wide_glare_cad,
     )
 
 
@@ -4093,17 +4311,26 @@ def recalibrate_tpf(
 ) -> lk.TargetPixelFile:
     """Recalibrate a TESS Target Pixel File from ``RAW_CNTS`` under ``HALOCVER = 1``.
 
-    Persistent (``>= 15%`` duty-cycle), 1D vertically core-connected (``sat_count >= 2`` along the
-    same CCD column), and 1-pixel core-shoulder (``>= 5%`` duty-cycle) stellar full-well bleed
-    pixels on non-glare quality-passing cadences remain finite (clamped to ``linearity.xml``
-    ``max_domain``) and are flagged in the 2D ``PIXEL_QUALITY`` extension under
-    ``PixelQuality.SAT_BLEED`` (including ``±1``-row vertical spill and the 1-pixel same-output
-    downstream serial LDE undershoot neighbour). Non-persistent saturation events are dilated per
-    cadence with the same ``±1``-row and downstream LDE kernel and masked to ``NaN`` in ``FLUX``
-    and ``FLUX_ERR``; full-height and partial-height 2D exterior-perimeter wide-field glare
-    cadences mask ``FLUX``, ``FLUX_ERR``, and ``SMEAR_ERR`` to ``NaN`` across the entire frame.
+    Persistent (``>= 15%`` duty-cycle), intermittent (saturated on at least
+    ``MIN_SAT_CADENCES_STATIC_MASK`` = 3 non-glare quality-passing cadences), 1D vertically
+    core-connected (``sat_count >= 2`` along the same CCD column), and 1-pixel core-shoulder
+    (``>= 5%`` duty-cycle) stellar full-well bleed pixels remain finite (clamped to
+    ``linearity.xml`` ``max_domain``) and are flagged on every cadence in the 2D
+    ``PIXEL_QUALITY`` extension under ``PixelQuality.SAT_BLEED`` (including ``±1``-row vertical
+    spill and the 1-pixel same-output downstream serial LDE undershoot neighbour). Saturation
+    events on fewer cadences (cosmic rays) are dilated per cadence with the same kernel and
+    masked to ``NaN`` in ``FLUX`` and ``FLUX_ERR``; full-height and partial-height 2D
+    exterior-perimeter wide-field glare cadences mask ``FLUX``, ``FLUX_ERR``, and ``SMEAR_ERR``
+    to ``NaN`` across the entire frame and set the standard TESS scattered-light bit
+    (``SCATTERED_LIGHT_QUALITY_BIT`` = 4096) in the per-cadence ``QUALITY`` column.
     Sparse SPOC ``RAW_CNTS == -1`` pixels remain ``NaN`` without poisoning ``smear="alternate"``
     flank bridging, and unanchored bleed columns always stamp ``PixelQuality.SMEAR_UNRESOLVED``.
+
+    ``smear="alternate_collateral"`` runs the alternate estimator only on columns whose collateral
+    smear is itself saturated or flagged (plus ``collateral_margin_cols`` neighbours); all other
+    columns keep their measured collateral smear exactly. ``smear="alternate"`` keeps the older,
+    broader selection. Whenever the alternate estimator ran, the product carries a ``SMEAR_COLS``
+    extension with the per-column record (see :func:`write_smear_columns_extension`).
     """
     cfg = config if config is not None else CalibrationConfig()
     hdul, src_path, quality_bitmask = _clone_input_tpf(tpf)
@@ -4135,14 +4362,15 @@ def desmear_calibrated_cutout(
 ) -> lk.TargetPixelFile:
     """Repair collateral-bleed smear corruption on calibrated FFI cutouts (e.g. ``TessCut``).
 
-    Persistent (``>= 15%`` duty-cycle), 1D vertically core-connected (``sat_count >= 2`` along the
-    same CCD column), and 1-pixel core-shoulder (``>= 5%`` duty-cycle) pixels exceeding
-    ``saturation_flux_threshold`` on non-glare quality-passing cadences are flagged in
-    ``PIXEL_QUALITY`` under ``PixelQuality.SAT_BLEED`` (with ``±1``-row vertical and downstream
-    LDE neighbour dilation). Non-persistent localized saturation events are dilated per cadence
-    and masked to ``NaN`` in ``FLUX`` and ``FLUX_ERR``, while full-height and partial-height 2D
-    exterior-perimeter wide-field glare cadences mask ``FLUX``, ``FLUX_ERR``, and ``SMEAR_ERR``
-    to ``NaN`` across the entire frame.
+    Persistent (``>= 15%`` duty-cycle), intermittent (>= ``MIN_SAT_CADENCES_STATIC_MASK`` = 3
+    cadences), 1D vertically core-connected (``sat_count >= 2`` along the same CCD column), and
+    1-pixel core-shoulder (``>= 5%`` duty-cycle) pixels exceeding ``saturation_flux_threshold``
+    on non-glare quality-passing cadences are flagged in ``PIXEL_QUALITY`` under
+    ``PixelQuality.SAT_BLEED`` (with ``±1``-row vertical and downstream LDE neighbour
+    dilation). Rarer localized saturation events are dilated per cadence and masked to ``NaN``
+    in ``FLUX`` and ``FLUX_ERR``, while full-height and partial-height 2D exterior-perimeter
+    wide-field glare cadences mask ``FLUX``, ``FLUX_ERR``, and ``SMEAR_ERR`` to ``NaN`` across
+    the entire frame and set ``SCATTERED_LIGHT_QUALITY_BIT`` in ``QUALITY``.
     """
     hdul, src_path, quality_bitmask = _clone_input_tpf(tpf)
     hdr0, hdu1, hdr2 = hdul[0].header, hdul[1], hdul[2].header
@@ -4317,6 +4545,7 @@ def desmear_calibrated_cutout(
         if "FLUX_BKG_ERR" in names:
             hdul[1].data["FLUX_BKG_ERR"] = np.float32(0.0)
 
+    flag_glare_cadences(hdul[1], wide_glare_cut)
     append_smear_err_column(hdul, delta_m_err.astype(np.float32))
     write_pixel_quality(hdul, pq_out)
     write_mundey_provenance(hdul, bkgsub=effective_bkgsub, smear_mode="cutout")
