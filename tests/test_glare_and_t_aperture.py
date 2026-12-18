@@ -19,6 +19,7 @@ from mundey import (
     read_smear_err,
     recalibrate_tpf,
 )
+from mundey.archive import ALT_SMEAR_CACHE_VERSION
 from mundey.calibration import _dilate_vertical_bool
 from mundey.smear import AlternateSmearConfig, _estimate_alternate_smear_stamp
 
@@ -693,7 +694,8 @@ def test_sweeping_partial_height_diagonal_glare_ramps_and_sirius_s06(
     )
     # Persistent >=5% core-connected tip excursion (5/88 = 5.7% >= 5% -> retained in SAT_BLEED)
     pers_tip_cads = np.arange(30, 35, dtype=int)
-    # Sub-5% sweeping core-adjacent pixel (3/88 = 3.4% < 5%, >= 2 -> NOT flooded into SAT_BLEED!)
+    # Intermittent core-adjacent pixel (3/88 = 3.4% < 5%): saturates on 3 kept cadences, so it is
+    # masked on every cadence through the static SAT_BLEED bit (changed in v2.0.2, was per-cadence).
     sub5_adj_cads = np.array([40, 41, 80], dtype=int)
     sub5_row, sub5_col = int(bleed_rows[len(bleed_rows) // 2]), 4  # laterally adjacent to col 5
 
@@ -739,16 +741,18 @@ def test_sweeping_partial_height_diagonal_glare_ramps_and_sirius_s06(
 
     expected_core = bundle.bleed_mask.copy()
     expected_core[tip_row, 5] = True
+    expected_core[sub5_row, sub5_col] = True  # intermittent pixel: static mask on all cadences
     expected_sat = _dilate_vertical_bool(expected_core, radius=1)
     expected_sat[:, 6] |= expected_core[:, 5]
+    expected_sat[:, sub5_col + 1] |= expected_core[:, sub5_col]
 
     clean_cads = np.setdiff1d(np.arange(n_cad), np.concatenate([glare_cads, sub5_adj_cads]))
     for cal_i in (cal_std_ch, cal_alt_cold, cal_alt_warm):
         pq_i = read_pixel_quality(cal_i)
         got_sat_i = (pq_i & int(PixelQuality.SAT_BLEED)) != 0
         np.testing.assert_array_equal(got_sat_i, expected_sat)
-        # Sub-5% core-adjacent pixel (sub5_row, 4) was NOT flooded into permanent SAT_BLEED!
-        assert not got_sat_i[sub5_row, sub5_col]
+        # The intermittent core-adjacent pixel (sub5_row, 4) is in the static SAT_BLEED mask
+        assert got_sat_i[sub5_row, sub5_col]
         assert int(np.sum(pq_i == 0)) > 580
 
         flux_i = cal_i.hdu[1].data["FLUX"]
@@ -760,8 +764,8 @@ def test_sweeping_partial_height_diagonal_glare_ramps_and_sirius_s06(
         assert np.all(np.isnan(serr_i[glare_cads]))
         assert np.all(np.isfinite(flux_i[clean_cads]))
         assert np.all(np.isfinite(serr_i[clean_cads]))
-        # Sub-5% transient saturation on (sub5_row, 4) is masked per-cadence on sub5_adj_cads
-        assert np.all(np.isnan(flux_i[sub5_adj_cads, sub5_row - 1 : sub5_row + 2, sub5_col]))
+        # ... so it is no longer blanked per cadence: no flux-correlated dropout on sub5_adj_cads
+        assert np.all(np.isfinite(flux_i[sub5_adj_cads, sub5_row - 1 : sub5_row + 2, sub5_col]))
         assert np.all(np.isfinite(flux_i[sub5_adj_cads, 0, 0]))
 
     # Verify desmear_calibrated_cutout handles the same partial-height glare ramps consistently
@@ -933,7 +937,7 @@ def test_alt_blf_smearver_v2_rejects_stale_cache_and_preserves_standard_blf(
     tpf_builder,
     tmp_path: Path,
 ) -> None:
-    """Stale -alt- BLF without SMEARVER>=3 is ignored & overwritten; SMEARVER==3 hits cache."""
+    """Stale -alt- BLF without the current SMEARVER is ignored & overwritten; current hits."""
     bundle = tpf_builder(
         tmp_path / "smearver_src",
         col0_1based=210,
@@ -969,7 +973,7 @@ def test_alt_blf_smearver_v2_rejects_stale_cache_and_preserves_standard_blf(
         p for p in (cache_dir / "s0020").glob("*-smrow-*-blf.fits") if "-alt-" not in p.name
     )
     with fits.open(alt_blf) as ah:
-        assert int(ah[1].header["SMEARVER"]) == 3
+        assert int(ah[1].header["SMEARVER"]) == ALT_SMEAR_CACHE_VERSION
         assert float(ah[1].header["SMEARPED"]) >= 0.0
     assert float(cal_ref.hdu[0].header["SMEARPED"]) >= 0.0
     with fits.open(std_blf) as sh:
@@ -999,12 +1003,12 @@ def test_alt_blf_smearver_v2_rejects_stale_cache_and_preserves_standard_blf(
         cal_rebuilt_slice.flux.value, cal_ref.flux.value[:8], rtol=1e-3, atol=0.5
     )
     with fits.open(alt_blf) as ah:
-        assert int(ah[1].header["SMEARVER"]) == 3
+        assert int(ah[1].header["SMEARVER"]) == ALT_SMEAR_CACHE_VERSION
         assert len(ah[1].data["CADENCENO"]) == 8
 
-    # Also check SMEARVER == 2 (pedestal-inflated SMEAR_ERR) is rejected and rebuilt on the full TPF
+    # Also check the previous SMEARVER is rejected and rebuilt on the full TPF
     with fits.open(alt_blf, mode="update", memmap=False) as ah:
-        ah[1].header["SMEARVER"] = 2
+        ah[1].header["SMEARVER"] = ALT_SMEAR_CACHE_VERSION - 1
         ah[1].data["SMEAR"][:] = 77_777.0
         ah.flush()
 
@@ -1017,7 +1021,7 @@ def test_alt_blf_smearver_v2_rejects_stale_cache_and_preserves_standard_blf(
     )
     np.testing.assert_allclose(cal_rebuilt_v2.flux.value, cal_ref.flux.value, rtol=1e-5)
     with fits.open(alt_blf) as ah:
-        assert int(ah[1].header["SMEARVER"]) == 3
+        assert int(ah[1].header["SMEARVER"]) == ALT_SMEAR_CACHE_VERSION
 
     # Also check SMEARVER == 1 is rejected and rebuilt on full 12-cadence TPF
     with fits.open(alt_blf, mode="update", memmap=False) as ah:
@@ -1034,11 +1038,11 @@ def test_alt_blf_smearver_v2_rejects_stale_cache_and_preserves_standard_blf(
     )
     np.testing.assert_allclose(cal_rebuilt_full.flux.value, cal_ref.flux.value, rtol=1e-5)
     with fits.open(alt_blf) as ah:
-        assert int(ah[1].header["SMEARVER"]) == 3
+        assert int(ah[1].header["SMEARVER"]) == ALT_SMEAR_CACHE_VERSION
         assert len(ah[1].data["CADENCENO"]) == 12
 
     # 2. Remove raw _col.fits so ONLY -blf.fits caches remain: both standard BLF (no SMEARVER)
-    # and SMEARVER==3 -alt- BLF must hit cleanly offline!
+    # and the current-SMEARVER -alt- BLF must hit cleanly offline!
     for raw_col in bundle.ddir.glob("*-s_col.fits"):
         raw_col.unlink()
 
@@ -1200,8 +1204,10 @@ def test_variable_star_90pct_glare_slice_t_crossbar_and_vertical_bleed_taper(
     assert np.all(np.isfinite(read_smear_err(cal_tw, apply_quality_mask=False)))
 
     # 4. 6-row vertical bleed-tip duty-cycle taper (14%, 11%, 8%, 5%, 3%, 2% along core col 5)
-    # must propagate 1D vertically into SAT_BLEED (zero peak-flux NaN dropouts!), while a 3%
-    # lateral hit on adjacent halo col 4 stays out of permanent SAT_BLEED.
+    # must propagate 1D vertically into SAT_BLEED (zero peak-flux NaN dropouts!). A 3-cadence
+    # (3%) lateral hit on adjacent halo col 4 now joins SAT_BLEED too (v2.0.2: three kept
+    # saturated cadences is intermittent saturation, masked on every cadence), while a
+    # 2-cadence spike stays a per-cadence event.
     b_taper = tpf_builder(
         tmp_path / "bleed_tip_taper",
         col0_1based=210,
@@ -1244,9 +1250,12 @@ def test_variable_star_90pct_glare_slice_t_crossbar_and_vertical_bleed_taper(
     assert np.all(sat_tp[14:31, 6])
     assert np.all(np.isfinite(cal_tp.hdu[1].data["FLUX"][:14, 14:31, 5]))
     assert np.all(np.isfinite(cal_tp.hdu[1].data["FLUX"][:14, 14:31, 6]))
-    # Disconnected row 5 of col 5 AND 3% lateral pixel (25, 4) are NOT flooded into SAT_BLEED!
+    # Disconnected 2-cadence row 5 of col 5 is NOT flooded into SAT_BLEED (below the minimum)
     assert not sat_tp[5, 5]
-    assert not sat_tp[25, 4]
+    # The 3-cadence lateral pixel (25, 4) IS in the static mask, so it is finite on every
+    # cadence instead of blanked on cadences 80..82.
+    assert sat_tp[25, 4]
+    assert np.all(np.isfinite(cal_tp.hdu[1].data["FLUX"][[80, 81, 82], 25, 4]))
 
 
 def test_multichunk_cold_alternate_glare_chunk_keeps_bridged_col_resolved(
