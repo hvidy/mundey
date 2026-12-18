@@ -984,14 +984,6 @@ def _bridge_bleed_columns(
             clean_sub[:, idx_b] = False
             if allow_defer:
                 deferred_cols.append(c)
-            elif off_target_smear is not None:
-                m_hat[:, c] = off_target_smear
-                base_off = (
-                    np.where(np.isfinite(off_target_smear_err), off_target_smear_err, 0.0)
-                    if off_target_smear_err is not None
-                    else np.zeros(n_t, dtype=np.float64)
-                )
-                m_err[:, c] = np.hypot(base_off, unres_smear_scale)
             else:
                 unresolved_col_mask[c] = True
             continue
@@ -1147,6 +1139,41 @@ def _bridge_bleed_columns(
     return act_cols, deferred_cols, w_sources
 
 
+def _populate_unresolved_smear_fallback(
+    *,
+    m_hat: np.ndarray,
+    m_err: np.ndarray,
+    unresolved_col_mask: np.ndarray,
+    finite_cad_2d: np.ndarray,
+    off_target_smear: np.ndarray | None,
+    off_target_smear_err: np.ndarray | None,
+    unres_smear_scale: float,
+) -> None:
+    """Populate canonical ``off_target_smear`` / nearest-column fallback on unresolved columns."""
+    if not np.any(unresolved_col_mask):
+        return
+    n_t = m_hat.shape[0]
+    resolved_cols = np.flatnonzero(~unresolved_col_mask)
+    for c_unres in np.flatnonzero(unresolved_col_mask):
+        if off_target_smear is not None:
+            m_hat[:, c_unres] = off_target_smear
+            base_err = (
+                np.asarray(off_target_smear_err, dtype=np.float64)
+                if off_target_smear_err is not None
+                else np.zeros(n_t, dtype=np.float64)
+            )
+        elif resolved_cols.size > 0:
+            nearest = int(resolved_cols[np.argmin(np.abs(resolved_cols - c_unres))])
+            m_hat[:, c_unres] = m_hat[:, nearest]
+            base_err = m_err[:, nearest].copy()
+        else:
+            base_err = np.zeros(n_t, dtype=np.float64)
+        fin_cad = finite_cad_2d[:, c_unres]
+        m_hat[:, c_unres] = np.where(fin_cad, m_hat[:, c_unres], np.nan)
+        safe_base = np.where(np.isfinite(base_err), base_err, 0.0)
+        m_err[:, c_unres] = np.where(fin_cad, np.hypot(safe_base, unres_smear_scale), np.nan)
+
+
 def _estimate_alternate_smear_stamp(
     *,
     sci_pre_smear: np.ndarray,
@@ -1168,8 +1195,14 @@ def _estimate_alternate_smear_stamp(
     precomputed_wing_excess: np.ndarray | None = None,
     finite_mask_2d: np.ndarray | None = None,
     collat_sm_sat_2d: np.ndarray | None = None,
+    apply_unresolved_fallback: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
-    """Estimate concavity-guarded collateral-anchored smear ``M_hat`` across ``(N_t, nx)``."""
+    """Estimate concavity-guarded collateral-anchored smear ``M_hat`` across ``(N_t, nx)``.
+
+    On one-sided flank-clamped bleed columns, ``m_err`` (propagated to ``SMEAR_ERR``) includes
+    static spatial flank-extrapolation pedestal uncertainty (``clamp_grad_var``) alongside
+    per-cadence shot noise.
+    """
     cfg = config if config is not None else AlternateSmearConfig()
     n_t, ny, nx = sci_pre_smear.shape
     safe_flat = np.where(np.isfinite(flat_2d) & (flat_2d > 0.0), flat_2d, 1.0)
@@ -1297,6 +1330,9 @@ def _estimate_alternate_smear_stamp(
         return m_hat, m_err, np.zeros(nx, dtype=bool), zero_floor_clamped
 
     u_anchor_all = (sci_pre_smear - m_hat[:, None, :]) / safe_flat[None, :, :]
+    m_hat[:, c_bleed_mask] = np.nan
+    m_err[:, c_bleed_mask] = np.nan
+    u_anchor_all[:, :, c_bleed_mask] = np.nan
     active_good = use_good & np.any(np.isfinite(sci_pre_smear), axis=(1, 2))
     if not np.any(active_good):
         active_good = np.any(np.isfinite(sci_pre_smear), axis=(1, 2))
@@ -1321,57 +1357,60 @@ def _estimate_alternate_smear_stamp(
         ).copy()
         w_sources: np.ndarray | None = None
 
-        for _step in range(nx):
-            if not pending_cols:
-                break
-            anch_fin_curr = _majority_finite_mask_2d(
-                u_anchor_all, active_good, maj_good_thresh, any_finite_2d
-            )
-            base_curr = (~sat_bleed_2d) & (~source_mask_2d) & anch_fin_curr
-            anchor_ok_curr = (anch_cols_curr & (~strap_col_mask))[None, :] & base_curr
-            if not np.any(anchor_ok_curr) and np.any(anch_cols_curr):
-                anchor_ok_curr = anch_cols_curr[None, :] & base_curr
+        for maj_step_thr in (maj_good_thresh, 1):
+            for _step in range(nx):
+                if not pending_cols:
+                    break
+                anch_fin_curr = _majority_finite_mask_2d(
+                    u_anchor_all, active_good, maj_step_thr, any_finite_2d
+                )
+                base_curr = (~sat_bleed_2d) & (~source_mask_2d) & anch_fin_curr
+                anchor_ok_curr = (anch_cols_curr & (~strap_col_mask))[None, :] & base_curr
+                if not np.any(anchor_ok_curr) and np.any(anch_cols_curr):
+                    anchor_ok_curr = anch_cols_curr[None, :] & base_curr
 
-            solved_step, deferred_step, w_sources = _bridge_bleed_columns(
-                resolvable_cols=pending_cols,
-                sci_pre_smear=sci_pre_smear,
-                sci_sigma_pre=sci_sigma_pre,
-                safe_flat=safe_flat,
-                u_anchor_all=u_anchor_all,
-                anchor_pixel_ok=anchor_ok_curr,
-                anchor_col_cand=anchor_col_cand,
-                clean_rows_2d=clean_rows_2d,
-                source_var=source_var,
-                shared_off_var=shared_off_var,
-                s_shared=s_shared,
-                w_sources=w_sources,
-                off_target_smear=off_target_smear,
-                off_target_smear_err=off_target_smear_err,
-                unres_smear_scale=unres_smear_scale,
-                m_hat=m_hat,
-                m_err=m_err,
-                unresolved_col_mask=unresolved_col_mask,
-                use_good=use_good,
-                active_good=active_good,
-                maj_good_thresh=maj_good_thresh,
-                cfg=cfg,
-                precomputed_wing_excess=precomputed_wing_excess,
-                allow_defer=True,
-            )
-            if not deferred_step:
-                pending_cols = []
+                solved_step, deferred_step, w_sources = _bridge_bleed_columns(
+                    resolvable_cols=pending_cols,
+                    sci_pre_smear=sci_pre_smear,
+                    sci_sigma_pre=sci_sigma_pre,
+                    safe_flat=safe_flat,
+                    u_anchor_all=u_anchor_all,
+                    anchor_pixel_ok=anchor_ok_curr,
+                    anchor_col_cand=anchor_col_cand,
+                    clean_rows_2d=clean_rows_2d,
+                    source_var=source_var,
+                    shared_off_var=shared_off_var,
+                    s_shared=s_shared,
+                    w_sources=w_sources,
+                    off_target_smear=off_target_smear,
+                    off_target_smear_err=off_target_smear_err,
+                    unres_smear_scale=unres_smear_scale,
+                    m_hat=m_hat,
+                    m_err=m_err,
+                    unresolved_col_mask=unresolved_col_mask,
+                    use_good=use_good,
+                    active_good=active_good,
+                    maj_good_thresh=maj_step_thr,
+                    cfg=cfg,
+                    precomputed_wing_excess=precomputed_wing_excess,
+                    allow_defer=True,
+                )
+                if not deferred_step:
+                    pending_cols = []
+                    break
+                if not solved_step:
+                    break
+                u_anchor_all[:, :, solved_step] = (
+                    sci_pre_smear[:, :, solved_step] - m_hat[:, None, solved_step]
+                ) / safe_flat[None, :, solved_step]
+                anch_cols_curr[solved_step] = True
+                pending_cols = deferred_step
+            if not pending_cols or maj_good_thresh <= 1:
                 break
-            if not solved_step:
-                break
-            u_anchor_all[:, :, solved_step] = (
-                sci_pre_smear[:, :, solved_step] - m_hat[:, None, solved_step]
-            ) / safe_flat[None, :, solved_step]
-            anch_cols_curr[solved_step] = True
-            pending_cols = deferred_step
 
         if pending_cols:
             anch_fin_fin = _majority_finite_mask_2d(
-                u_anchor_all, active_good, maj_good_thresh, any_finite_2d
+                u_anchor_all, active_good, 1, any_finite_2d
             )
             base_fin = (~sat_bleed_2d) & (~source_mask_2d) & anch_fin_fin
             anchor_ok_fin = (anch_cols_curr & (~strap_col_mask))[None, :] & base_fin
@@ -1398,32 +1437,38 @@ def _estimate_alternate_smear_stamp(
                 unresolved_col_mask=unresolved_col_mask,
                 use_good=use_good,
                 active_good=active_good,
-                maj_good_thresh=maj_good_thresh,
+                maj_good_thresh=1,
                 cfg=cfg,
                 precomputed_wing_excess=precomputed_wing_excess,
                 allow_defer=False,
             )
 
-    if np.any(unresolved_col_mask):
-        resolved_cols = np.flatnonzero(~unresolved_col_mask)
-        for c_unres in np.flatnonzero(unresolved_col_mask):
-            if off_target_smear is not None:
-                m_hat[:, c_unres] = off_target_smear
-                base_err = (
-                    np.asarray(off_target_smear_err, dtype=np.float64)
-                    if off_target_smear_err is not None
-                    else np.zeros(n_t, dtype=np.float64)
-                )
-            elif resolved_cols.size > 0:
-                nearest = int(resolved_cols[np.argmin(np.abs(resolved_cols - c_unres))])
-                m_hat[:, c_unres] = m_hat[:, nearest]
-                base_err = m_err[:, nearest].copy()
-            else:
-                base_err = np.zeros(n_t, dtype=np.float64)
-            finite_cad = np.any(np.isfinite(sci_pre_smear[:, :, c_unres]), axis=1)
-            safe_base = np.where(np.isfinite(base_err), base_err, 0.0)
-            m_err[:, c_unres] = np.where(
-                finite_cad, np.hypot(safe_base, unres_smear_scale), np.nan
-            )
+    cad_fin_any = np.any(np.isfinite(sci_pre_smear), axis=1)
+    bridged_2d = c_bleed_mask[None, :] & np.isfinite(m_hat)
+    n_any_fin = np.sum(cad_fin_any, axis=0)
+    n_any_br = np.sum(cad_fin_any & bridged_2d, axis=0)
+    if good_cad_mask is not None and np.any(good_cad_mask):
+        cad_fin_cl = cad_fin_any & good_cad_mask[:, None]
+        n_cl_fin = np.sum(cad_fin_cl, axis=0)
+        n_cl_br = np.sum(cad_fin_cl & bridged_2d, axis=0)
+        duty_unres = np.where(
+            n_cl_fin > 0,
+            (5 * n_cl_br) < (4 * n_cl_fin),
+            (n_any_fin > 0) & ((5 * n_any_br) < (4 * n_any_fin)),
+        )
+    else:
+        duty_unres = (n_any_fin > 0) & ((5 * n_any_br) < (4 * n_any_fin))
+    unresolved_col_mask |= c_bleed_mask & duty_unres
+
+    if apply_unresolved_fallback and np.any(unresolved_col_mask):
+        _populate_unresolved_smear_fallback(
+            m_hat=m_hat,
+            m_err=m_err,
+            unresolved_col_mask=unresolved_col_mask,
+            finite_cad_2d=cad_fin_any,
+            off_target_smear=off_target_smear,
+            off_target_smear_err=off_target_smear_err,
+            unres_smear_scale=unres_smear_scale,
+        )
 
     return m_hat, m_err, unresolved_col_mask, zero_floor_clamped

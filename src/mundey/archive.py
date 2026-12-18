@@ -25,6 +25,7 @@ from ._contract import atomic_publish, atomic_temp_path, make_atomic_tmp_path, r
 
 S3_TESS_PUBLIC_ROOT: str = "stpubdata/tess/public"
 DEFAULT_CHUNK_ROWS: int = 4096
+ALT_SMEAR_CACHE_VERSION: int = 2
 CadenceKind = Literal["2min", "20s"]
 
 
@@ -856,6 +857,11 @@ def write_smear_blf(
     hdu1 = fits.BinTableHDU.from_columns(fits.ColDefs(cols), name="SMEAR")
     hdu1.header["BLFVER"] = (2, "Mundey -blf cache schema version")
     hdu1.header["SMEARMOD"] = (smear_mode, "Mundey smear estimation mode")
+    if smear_mode == "alternate":
+        hdu1.header["SMEARVER"] = (
+            ALT_SMEAR_CACHE_VERSION,
+            "Alternate smear & glare algorithm version",
+        )
     hdu1.header["CADMATCH"] = (str(cadence_match), "Collateral cadence pairing mode")
     hdu1.header["SRCMASK"] = (
         str(source_mask_digest),
