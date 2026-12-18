@@ -169,9 +169,11 @@ def test_calibrate_2output_alternate_smear_and_cache_isolation(
         atol=2.0,
     )
     # Right flank cols 7..11 (RAWX 558..562) are CCID-80 strap-masked, so bleed col 6 clamps
-    # to Output A left flank and inflates SMEAR_ERR on bright-gradient cadences 2..3!
+    # to Output A left flank on bright-gradient cadences 2..3. The static flank-extrapolation
+    # pedestal is recorded in SMEARPED, not added to the per-cadence SMEAR_ERR.
     serr1 = read_smear_err_column(tpf1, quality_masked=False)
-    assert float(np.min(serr1[2:, 6])) > 10.0 * float(np.max(serr1[:2, 6]))
+    assert float(np.max(serr1[2:, 6])) < 5.0 * float(np.max(serr1[:2, 6]))
+    assert float(tpf1.hdu[0].header["SMEARPED"]) > 0.0
 
     alt_caches = sorted(shared_ddir.glob("*-0000000111111111-*-alt-s_col-blf.fits"))
     assert len(alt_caches) == 2

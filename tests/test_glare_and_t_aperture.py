@@ -933,7 +933,7 @@ def test_alt_blf_smearver_v2_rejects_stale_cache_and_preserves_standard_blf(
     tpf_builder,
     tmp_path: Path,
 ) -> None:
-    """Stale -alt- BLF without SMEARVER>=2 is ignored & overwritten; SMEARVER==2 hits cache."""
+    """Stale -alt- BLF without SMEARVER>=3 is ignored & overwritten; SMEARVER==3 hits cache."""
     bundle = tpf_builder(
         tmp_path / "smearver_src",
         col0_1based=210,
@@ -969,7 +969,9 @@ def test_alt_blf_smearver_v2_rejects_stale_cache_and_preserves_standard_blf(
         p for p in (cache_dir / "s0020").glob("*-smrow-*-blf.fits") if "-alt-" not in p.name
     )
     with fits.open(alt_blf) as ah:
-        assert int(ah[1].header["SMEARVER"]) == 2
+        assert int(ah[1].header["SMEARVER"]) == 3
+        assert float(ah[1].header["SMEARPED"]) >= 0.0
+    assert float(cal_ref.hdu[0].header["SMEARPED"]) >= 0.0
     with fits.open(std_blf) as sh:
         assert "SMEARVER" not in sh[1].header
 
@@ -997,8 +999,25 @@ def test_alt_blf_smearver_v2_rejects_stale_cache_and_preserves_standard_blf(
         cal_rebuilt_slice.flux.value, cal_ref.flux.value[:8], rtol=1e-3, atol=0.5
     )
     with fits.open(alt_blf) as ah:
-        assert int(ah[1].header["SMEARVER"]) == 2
+        assert int(ah[1].header["SMEARVER"]) == 3
         assert len(ah[1].data["CADENCENO"]) == 8
+
+    # Also check SMEARVER == 2 (pedestal-inflated SMEAR_ERR) is rejected and rebuilt on the full TPF
+    with fits.open(alt_blf, mode="update", memmap=False) as ah:
+        ah[1].header["SMEARVER"] = 2
+        ah[1].data["SMEAR"][:] = 77_777.0
+        ah.flush()
+
+    cal_rebuilt_v2 = recalibrate_tpf(
+        bundle.tpf_path,
+        ddir=bundle.ddir,
+        cache_dir=cache_dir,
+        smear="alternate",
+        offline=True,
+    )
+    np.testing.assert_allclose(cal_rebuilt_v2.flux.value, cal_ref.flux.value, rtol=1e-5)
+    with fits.open(alt_blf) as ah:
+        assert int(ah[1].header["SMEARVER"]) == 3
 
     # Also check SMEARVER == 1 is rejected and rebuilt on full 12-cadence TPF
     with fits.open(alt_blf, mode="update", memmap=False) as ah:
@@ -1015,11 +1034,11 @@ def test_alt_blf_smearver_v2_rejects_stale_cache_and_preserves_standard_blf(
     )
     np.testing.assert_allclose(cal_rebuilt_full.flux.value, cal_ref.flux.value, rtol=1e-5)
     with fits.open(alt_blf) as ah:
-        assert int(ah[1].header["SMEARVER"]) == 2
+        assert int(ah[1].header["SMEARVER"]) == 3
         assert len(ah[1].data["CADENCENO"]) == 12
 
     # 2. Remove raw _col.fits so ONLY -blf.fits caches remain: both standard BLF (no SMEARVER)
-    # and SMEARVER==2 -alt- BLF must hit cleanly offline!
+    # and SMEARVER==3 -alt- BLF must hit cleanly offline!
     for raw_col in bundle.ddir.glob("*-s_col.fits"):
         raw_col.unlink()
 
@@ -1835,3 +1854,69 @@ def test_multichunk_partial_flank_sat_chunk_invariance_and_per_col_unres_fallbac
                 assert np.all(se5[:, 7] > 500.0)
 
 
+
+def _flank_clamp_stamp(
+    *, one_sided: bool, bleed_col: int, nx: int, n_t: int = 200, sigma: float = 3.0
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Stamp with a steep static column gradient, one saturated bleed column, Gaussian noise."""
+    rng = np.random.default_rng(11)
+    ny = 60
+    raw_sat = np.zeros((ny, nx), dtype=bool)
+    raw_sat[25:36, bleed_col] = True
+    xx = np.broadcast_to(np.arange(nx, dtype=np.float64), (ny, nx))
+    sci = 300.0 + 40.0 * xx[None] + rng.normal(0.0, sigma, size=(n_t, ny, nx))
+    sci[:, raw_sat] = 2.0e5
+    if one_sided:
+        sci[:, :, bleed_col + 1 :] = np.nan
+    return sci, np.full((n_t, ny, nx), sigma), raw_sat
+
+
+def _alt_smear_with_pedestal(
+    sci: np.ndarray, sigma: np.ndarray, raw_sat: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    nx = raw_sat.shape[1]
+    ped = np.zeros(nx, dtype=np.float64)
+    m_hat, m_err, unres, _ = _estimate_alternate_smear_stamp(
+        sci_pre_smear=sci,
+        sci_sigma_pre=sigma,
+        flat_2d=np.ones(raw_sat.shape),
+        collat_smear_stamp=None,
+        collat_smear_err_stamp=None,
+        collat_sm_sat_cols=None,
+        off_target_smear=None,
+        off_target_smear_err=None,
+        raw_sat_2d=raw_sat,
+        sat_bleed_2d=raw_sat,
+        strap_col_mask=np.zeros(nx, dtype=bool),
+        source_mask_2d=np.zeros(raw_sat.shape, dtype=bool),
+        config=AlternateSmearConfig(flank_width=4, min_clean_rows=5, row0_1based=1989),
+        pedestal_rms_out=ped,
+    )
+    assert not unres[raw_sat.any(axis=0)].any()
+    return m_hat, m_err, ped
+
+
+def test_one_sided_flank_clamp_excludes_static_pedestal_from_smear_err() -> None:
+    """One-sided flank-clamped SMEAR_ERR is cadence-to-cadence noise; the pedestal is separate."""
+    int_time_denom = 1.98 * 0.99  # e-/frame -> e-/s, as ``smear_rate_denom``
+
+    # One-sided: bleed on the right-hand edge column, steep static spatial gradient (40 e-/col).
+    sci, sig, sat = _flank_clamp_stamp(one_sided=True, bleed_col=8, nx=9)
+    m_hat, m_err, ped = _alt_smear_with_pedestal(sci, sig, sat)
+    emp_std = float(np.std(m_hat[:, 8] / int_time_denom, ddof=1))
+    smear_err = float(np.median(m_err[:, 8] / int_time_denom))
+    # Previously inflated by the static pedestal (~50 e-/s, ~180x the 0.28 e-/s scatter).
+    assert 0.8 <= smear_err / emp_std <= 1.2
+    ped_rate = float(ped[8] / int_time_denom)
+    assert ped_rate > 10.0 * smear_err
+    # The pedestal bounds the real static offset of the one-sided estimate.
+    static_offset = abs(float(np.mean(m_hat[:, 8]))) / int_time_denom
+    assert 0.5 * static_offset <= ped_rate <= 2.0 * static_offset
+    assert np.all(ped[:8] == 0.0)
+
+    # Symmetric two-sided flanks: no clamp, so a zero pedestal and unchanged noise-level error.
+    sci2, sig2, sat2 = _flank_clamp_stamp(one_sided=False, bleed_col=5, nx=11)
+    m_hat2, m_err2, ped2 = _alt_smear_with_pedestal(sci2, sig2, sat2)
+    emp_std2 = float(np.std(m_hat2[:, 5] / int_time_denom, ddof=1))
+    assert np.all(ped2 == 0.0)
+    assert 0.8 <= float(np.median(m_err2[:, 5] / int_time_denom)) / emp_std2 <= 1.2

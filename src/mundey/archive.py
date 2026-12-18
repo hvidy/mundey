@@ -25,7 +25,7 @@ from ._contract import atomic_publish, atomic_temp_path, make_atomic_tmp_path, r
 
 S3_TESS_PUBLIC_ROOT: str = "stpubdata/tess/public"
 DEFAULT_CHUNK_ROWS: int = 4096
-ALT_SMEAR_CACHE_VERSION: int = 2
+ALT_SMEAR_CACHE_VERSION: int = 3
 CadenceKind = Literal["2min", "20s"]
 
 
@@ -819,8 +819,13 @@ def write_smear_blf(
     int_time: float | None = None,
     time_unit: str = "BJD - 2457000, days",
     stage_dir: Path | None = None,
+    smear_ped: float | None = None,
 ) -> Path:
-    """Atomically write a ``smrow-...-blf.fits`` cache with ``CADENCENO`` (``'J'``)."""
+    """Atomically write a ``smrow-...-blf.fits`` cache with ``CADENCENO`` (``'J'``).
+
+    ``smear_ped`` (alternate mode only) is stored as ``SMEARPED``, the static flank-clamp smear
+    pedestal systematic in e-/s, so a warm cache restores it without recomputing the smear.
+    """
     sm_arr = np.asarray(smear, dtype=np.float64)
     ncols = sm_arr.shape[1]
     cols = _time_cadence_columns(time, cadenceno, time_unit)
@@ -862,6 +867,11 @@ def write_smear_blf(
             ALT_SMEAR_CACHE_VERSION,
             "Alternate smear & glare algorithm version",
         )
+        if smear_ped is not None:
+            hdu1.header["SMEARPED"] = (
+                round(float(smear_ped), 4),
+                "Static flank-clamp smear pedestal sys [e-/s]",
+            )
     hdu1.header["CADMATCH"] = (str(cadence_match), "Collateral cadence pairing mode")
     hdu1.header["SRCMASK"] = (
         str(source_mask_digest),

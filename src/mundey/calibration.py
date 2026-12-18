@@ -1908,6 +1908,17 @@ class _CalibrationContext:
     srcmask_digest: str
     strap_col_mask: np.ndarray
     quality_mask: np.ndarray
+    # Per-column static flank-clamp smear pedestal systematic [e-/s], set by the cold alternate
+    # pass or restored from ``-alt-`` cache headers; ``None`` until an alternate smear is known.
+    smear_ped_rate_cols: np.ndarray | None = None
+
+
+def _max_smear_ped(ped_cols: np.ndarray | None) -> float:
+    """Largest per-column static flank-clamp pedestal [e-/s]; ``0.0`` when unclamped or unset."""
+    if ped_cols is None or ped_cols.size == 0:
+        return 0.0
+    fin = ped_cols[np.isfinite(ped_cols)]
+    return float(np.max(fin)) if fin.size > 0 else 0.0
 
 
 def _raw_cnts_null_val(hdu1: fits.BinTableHDU) -> int:
@@ -2124,6 +2135,7 @@ def _try_load_alt_caches(
     err_stamp = np.full((ctx.n_tpf, ctx.nx), np.nan, dtype=np.float64)
     unres_cols = np.zeros(ctx.nx, dtype=bool)
     alt_all_matched = np.ones(ctx.n_tpf, dtype=bool)
+    ped_cols = np.zeros(ctx.nx, dtype=np.float64)
 
     for out in ctx.unique_outputs:
         c0, c1, sm_c0, sm_c1 = _output_slice_bounds(ctx, out)
@@ -2154,7 +2166,10 @@ def _try_load_alt_caches(
                 alt_matched[:, None], alt_err_512[:, sm_c0:sm_c1], np.nan
             )
             unres_cols[c0:c1] = np.asarray(alt_hdul["ALT_UNRES"].data, dtype=bool)[sm_c0:sm_c1]
+            with contextlib.suppress(TypeError, ValueError):
+                ped_cols[c0:c1] = float(alt_hdu1.header.get("SMEARPED", 0.0))
 
+    ctx.smear_ped_rate_cols = ped_cols
     return True, sm_stamp, err_stamp, unres_cols, alt_all_matched
 
 
@@ -3181,6 +3196,9 @@ def _persist_alt_caches(
                 source_mask_digest=ctx.srcmask_digest,
                 int_time=ctx.int_time,
                 time_unit=ctx.time_unit,
+                smear_ped=_max_smear_ped(
+                    ctx.smear_ped_rate_cols[c0:c1] if ctx.smear_ped_rate_cols is not None else None
+                ),
             )
         except OSError as exc:
             if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
@@ -3244,6 +3262,11 @@ def _finalize_calibrated_hdulist(
     )
     hdul[0].header["CADMATCH"] = (cadence_match, "Collateral cadence pairing mode")
     hdul[0].header["CADMISS"] = (int(n_missing), "Unmatched TPF cadences masked to NaN")
+    if eff_smear == "alternate":
+        hdul[0].header["SMEARPED"] = (
+            round(_max_smear_ped(ctx.smear_ped_rate_cols), 4),
+            "Static flank-clamp smear pedestal sys [e-/s]",
+        )
     if target_obj is not None:
         meta_dict = getattr(getattr(target_obj, "meta", None), "_dict", None)
         if isinstance(meta_dict, dict):
@@ -3413,6 +3436,9 @@ def _run_cold_alternate_pass(
         saturation_limit=float(np.mean(max_e_per_frame_list)) if max_e_per_frame_list else None,
     )
     c_bleed_mask = np.any(raw_sat_2d, axis=0) | collat_sm_sat_cols | col_has_bloom
+    # Static flank-clamp pedestal RMS per column [e-/frame]; chunk-wise sector medians merge by max.
+    ped_rms = np.zeros(ctx.nx, dtype=np.float64)
+    chunk_ped = np.zeros(ctx.nx, dtype=np.float64)
 
     if single_chunk_cache is not None:
         e_all, sig_all, sat_all = single_chunk_cache
@@ -3438,7 +3464,9 @@ def _run_cold_alternate_pass(
             precomputed_bleed_mask=c_bleed_mask,
             finite_mask_2d=any_finite_2d,
             collat_sm_sat_2d=collat_sm_sat_2d,
+            pedestal_rms_out=ped_rms,
         )
+        ctx.smear_ped_rate_cols = ped_rms / smear_rate_denom[0]
         if np.any(wide_glare_cad):
             m_hat_stamp[wide_glare_cad, :] = np.nan
             m_err_stamp[wide_glare_cad, :] = np.nan
@@ -3501,7 +3529,9 @@ def _run_cold_alternate_pass(
             finite_mask_2d=any_finite_2d,
             collat_sm_sat_2d=collat_sm_sat_2d[t0:t1],
             apply_unresolved_fallback=False,
+            pedestal_rms_out=chunk_ped,
         )
+        ped_rms = np.maximum(ped_rms, chunk_ped)
         if np.any(glare_c):
             mh_c[glare_c, :] = np.nan
             me_c[glare_c, :] = np.nan
@@ -3531,6 +3561,8 @@ def _run_cold_alternate_pass(
             matched_c=combined_matched[t0:t1],
             transient_mask_c=trans_c,
         )
+
+    ctx.smear_ped_rate_cols = ped_rms / smear_rate_denom[0]
 
     # Stamp SMEAR_UNRESOLVED whenever a bleed column is unbridged on > 20% of its clean
     # non-glare finite cadences (5 * bridged < 4 * fin), matching single-chunk runs across
@@ -4219,6 +4251,7 @@ def desmear_calibrated_cutout(
     if verbose:
         print(f"Desmearing calibrated cutout of shape {(n_tpf, ny, nx)}")
 
+    cutout_ped_rms = np.zeros(nx, dtype=np.float64)
     delta_m, delta_m_err, unresolved_cols, zero_floor_clamped = _estimate_alternate_smear_stamp(
         sci_pre_smear=u_masked,
         sci_sigma_pre=sigma_in,
@@ -4240,6 +4273,7 @@ def desmear_calibrated_cutout(
         bloom_detect_cube=bloom_cube,
         good_cad_mask=clean_good_cut,
         finite_mask_2d=any_fin_cut,
+        pedestal_rms_out=cutout_ped_rms,
     )
 
     effective_bkgsub = preserve_bkgsub
@@ -4288,6 +4322,10 @@ def desmear_calibrated_cutout(
     write_mundey_provenance(hdul, bkgsub=effective_bkgsub, smear_mode="cutout")
     hdul[0].header["CADMATCH"] = ("none", "Collateral cadence pairing mode")
     hdul[0].header["CADMISS"] = (0, "Unmatched TPF cadences masked to NaN")
+    hdul[0].header["SMEARPED"] = (
+        round(_max_smear_ped(cutout_ped_rms), 4),
+        "Static flank-clamp smear pedestal sys [e-/s]",
+    )
 
     out_tpf = lk.TessTargetPixelFile(hdul, quality_bitmask=quality_bitmask)
     if src_path is not None and hasattr(out_tpf, "path"):

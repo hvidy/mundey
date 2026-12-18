@@ -907,8 +907,17 @@ def _bridge_bleed_columns(
     cfg: AlternateSmearConfig,
     precomputed_wing_excess: np.ndarray | None,
     allow_defer: bool = False,
+    pedestal_rms_out: np.ndarray | None = None,
 ) -> tuple[list[int], list[int], np.ndarray | None]:
-    """Bridge clean flank columns across bleeding columns and solve Huber smear locations."""
+    """Bridge clean flank columns across bleeding columns and solve Huber smear locations.
+
+    ``m_err`` receives only the per-cadence, time-varying stochastic smear uncertainty
+    (``loc_err^2 + flank_smear_var``). The static spatial flank-extrapolation pedestal on
+    one-sided flank-clamped columns (``clamp_grad_var``) is a constant zero-point offset on the
+    column across the sector, not cadence-to-cadence noise, so it is excluded from ``m_err`` and
+    instead reported through ``pedestal_rms_out`` (shape ``(nx,)``, same units as ``m_err``):
+    the sector-median pedestal RMS of each solved column, ``0.0`` where it is unclamped.
+    """
     n_t, ny, nx = sci_pre_smear.shape
     n_res = len(resolvable_cols)
     j_hat = np.zeros((n_t, ny, n_res), dtype=np.float64)
@@ -1119,13 +1128,15 @@ def _bridge_bleed_columns(
                 flank_smear_var[:, rel_i] = fvar_c
 
         m_hat[:, col_idx] = loc_est[:, k_idx]
-        own_var = np.where(np.isfinite(loc_err[:, k_idx]), loc_err[:, k_idx] ** 2, 0.0) + (
-            clamp_grad_var[:, rel_i]
-        )
-        tot_var = (
-            loc_err[:, k_idx] ** 2 + flank_smear_var[:, rel_i] + clamp_grad_var[:, rel_i]
-        )
+        own_var = np.where(np.isfinite(loc_err[:, k_idx]), loc_err[:, k_idx] ** 2, 0.0)
+        tot_var = loc_err[:, k_idx] ** 2 + flank_smear_var[:, rel_i]
         m_err[:, col_idx] = np.sqrt(np.maximum(tot_var, 1e-12))
+        if pedestal_rms_out is not None:
+            ped_var = clamp_grad_var[:, rel_i]
+            if np.any(ped_var > 0.0):
+                pedestal_rms_out[col_idx] = float(np.sqrt(np.median(ped_var[ped_var > 0.0])))
+            else:
+                pedestal_rms_out[col_idx] = 0.0
         if need_w and w_sources is not None:
             w_updates.append((col_idx, w_avg_c, s_avg_c, own_var))
 
@@ -1196,13 +1207,19 @@ def _estimate_alternate_smear_stamp(
     finite_mask_2d: np.ndarray | None = None,
     collat_sm_sat_2d: np.ndarray | None = None,
     apply_unresolved_fallback: bool = True,
+    pedestal_rms_out: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
     """Estimate concavity-guarded collateral-anchored smear ``M_hat`` across ``(N_t, nx)``.
 
-    On one-sided flank-clamped bleed columns, ``m_err`` (propagated to ``SMEAR_ERR``) includes
-    static spatial flank-extrapolation pedestal uncertainty (``clamp_grad_var``) alongside
-    per-cadence shot noise.
+    ``m_err`` (propagated to ``SMEAR_ERR``) carries the per-cadence, time-varying stochastic
+    smear uncertainty, ``loc_err^2 + flank_smear_var``. The static spatial flank-extrapolation
+    pedestal on one-sided flank-clamped bleed columns is a time-invariant zero-point bias, not
+    cadence-to-cadence noise, so it is excluded from ``m_err``. If ``pedestal_rms_out`` (shape
+    ``(nx,)``) is given, it is filled in place with each column's sector-median pedestal RMS
+    in the units of ``m_err`` (``0.0`` for unclamped and unsolved columns).
     """
+    if pedestal_rms_out is not None:
+        pedestal_rms_out[:] = 0.0
     cfg = config if config is not None else AlternateSmearConfig()
     n_t, ny, nx = sci_pre_smear.shape
     safe_flat = np.where(np.isfinite(flat_2d) & (flat_2d > 0.0), flat_2d, 1.0)
@@ -1394,6 +1411,7 @@ def _estimate_alternate_smear_stamp(
                     cfg=cfg,
                     precomputed_wing_excess=precomputed_wing_excess,
                     allow_defer=True,
+                    pedestal_rms_out=pedestal_rms_out,
                 )
                 if not deferred_step:
                     pending_cols = []
@@ -1441,6 +1459,7 @@ def _estimate_alternate_smear_stamp(
                 cfg=cfg,
                 precomputed_wing_excess=precomputed_wing_excess,
                 allow_defer=False,
+                pedestal_rms_out=pedestal_rms_out,
             )
 
     cad_fin_any = np.any(np.isfinite(sci_pre_smear), axis=1)
