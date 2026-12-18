@@ -226,6 +226,7 @@ def test_huber_weighted_median_and_shared_off_target_smear_variance() -> None:
         config=AlternateSmearConfig(),
     )
     assert float(me6[0, 5]) >= 49.5
+    assert float(me6[0, 5]) < 55.0  # no static pedestal added on top of the shared 50.0
 
 
 def test_desmear_all_bloomed_positive_sky_warns_and_marks_bkgsub() -> None:
