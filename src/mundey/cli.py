@@ -124,7 +124,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("-o", "--output", type=str, required=True, help="Output FITS path.")
     p_cal.add_argument(
         "--smear",
-        choices=("automatic", "standard", "alternate"),
+        choices=("automatic", "standard", "alternate", "alternate_collateral"),
         default="automatic",
         help="Smear estimation mode (default: automatic).",
     )
