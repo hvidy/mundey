@@ -300,3 +300,44 @@ def test_recalibrate_alternate_collateral_writes_record_and_round_trips_cache(
     # The legacy alternate mode shares no cache with the collateral mode.
     legacy = _calibrate(bundle, tmp_path / "cache", "alternate")
     assert legacy.hdu[0].header["SMEARSEL"] == "legacy"
+
+
+def test_automatic_mode_defaults_to_collateral_first_selection() -> None:
+    from mundey import calibration
+
+    assert calibration.AUTOMATIC_BLEED_SELECTION == "collateral"
+    assert calibration._bleed_selection_for("automatic") == "collateral"
+    assert calibration._bleed_selection_for("alternate_collateral") == "collateral"
+    assert calibration._bleed_selection_for("alternate") == "legacy"  # still selectable by name
+
+
+def test_recalibrate_automatic_uses_collateral_selection_and_alternate_keeps_legacy(
+    tpf_builder, tmp_path
+) -> None:
+    bundle = tpf_builder(
+        tmp_path / "tpf",
+        col0_1based=675,
+        row0_1based=2034,  # top row is CCD row 2048, so "automatic" resolves to alternate
+        nx=15,
+        ny=15,
+        n_cadences=12,
+        include_bleed=True,
+        bleed_in_smrow=False,
+        flag_bad_cadence=False,
+        noise_sigma=2.0,
+        sky_dark_level=50.0,
+        seed=4004,
+    )
+    auto = _calibrate(bundle, tmp_path / "c_auto", "automatic")
+    assert auto.hdu[0].header["SMEARMOD"] == "alternate"
+    assert auto.hdu[0].header["SMEARSEL"] == "collateral"
+    legacy = _calibrate(bundle, tmp_path / "c_legacy", "alternate")
+    assert legacy.hdu[0].header["SMEARSEL"] == "legacy"
+    # Same collateral-first result as asking for it by name.
+    named = _calibrate(bundle, tmp_path / "c_named", "alternate_collateral")
+    np.testing.assert_array_equal(
+        auto.hdu["SMEAR_COLS"].data["SMEARSRC"], named.hdu["SMEAR_COLS"].data["SMEARSRC"]
+    )
+    np.testing.assert_allclose(
+        auto.hdu["PIXELS"].data["FLUX"], named.hdu["PIXELS"].data["FLUX"], equal_nan=True
+    )

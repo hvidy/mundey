@@ -35,8 +35,10 @@ DEFAULT_CHUNK_ROWS: int = 4096
 #     4: intermittently saturating pixels are masked on every cadence, which changes the
 #        anchors and flank estimates the alternate smear is built from.
 #     5: caches carry the column-selection policy (``SMEARSEL``) and the per-column smear record
-#        (``ALT_COLS`` extension); ``smear="alternate_collateral"`` estimates only columns whose
-#        collateral smear is itself saturated.
+#        (``ALT_COLS`` extension); ``smear="alternate_collateral"`` (and, by default,
+#        ``smear="automatic"``) estimates only columns whose collateral smear is itself
+#        saturated. A cache is reused only for the same selection, so products made under the
+#        older rule are never reused as if they were collateral-first.
 BLF_CACHE_VERSION: int = 3
 ALT_SMEAR_CACHE_VERSION: int = 5
 

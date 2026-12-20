@@ -91,8 +91,10 @@ _SMEAR_MODES: tuple[str, ...] = ("automatic", "standard", "alternate", "alternat
 # Which columns the alternate estimator replaces when ``smear="automatic"`` resolves to it.
 # ``smear="alternate"`` is always "legacy" and ``smear="alternate_collateral"`` is always
 # "collateral" (see ``mundey.smear.select_contaminated_columns``). Changing the default for
-# automatic mode is this one line.
-AUTOMATIC_BLEED_SELECTION: BleedSelection = "legacy"
+# automatic mode is this one line. "collateral" (the default) replaces the collateral smear only
+# where it is itself saturated or flagged; "legacy" is the older rule (any saturated science
+# pixel, saturated collateral smear, or bloom detection), still available as ``smear="alternate"``.
+AUTOMATIC_BLEED_SELECTION: BleedSelection = "collateral"
 
 
 def _bleed_selection_for(smear: str) -> BleedSelection:
@@ -4328,9 +4330,12 @@ def recalibrate_tpf(
 
     ``smear="alternate_collateral"`` runs the alternate estimator only on columns whose collateral
     smear is itself saturated or flagged (plus ``collateral_margin_cols`` neighbours); all other
-    columns keep their measured collateral smear exactly. ``smear="alternate"`` keeps the older,
-    broader selection. Whenever the alternate estimator ran, the product carries a ``SMEAR_COLS``
-    extension with the per-column record (see :func:`write_smear_columns_extension`).
+    columns keep their measured collateral smear exactly. ``smear="automatic"`` uses this same
+    collateral-first selection whenever it resolves to the alternate estimator
+    (``AUTOMATIC_BLEED_SELECTION``); ``smear="alternate"`` keeps the older, broader selection
+    (saturated science pixels, saturated collateral smear, or a bloom detection). Whenever the
+    alternate estimator ran, the product carries a ``SMEAR_COLS`` extension with the per-column
+    record (see :func:`write_smear_columns_extension`).
     """
     cfg = config if config is not None else CalibrationConfig()
     hdul, src_path, quality_bitmask = _clone_input_tpf(tpf)
