@@ -25,7 +25,17 @@ from ._contract import atomic_publish, atomic_temp_path, make_atomic_tmp_path, r
 
 S3_TESS_PUBLIC_ROOT: str = "stpubdata/tess/public"
 DEFAULT_CHUNK_ROWS: int = 4096
-ALT_SMEAR_CACHE_VERSION: int = 3
+# Version of the algorithm that produced each ``-blf.fits`` cache. Readers reject any cache
+# stamped with a lower number (or none) and rebuild it, so bump the number whenever a change
+# alters the cached values:
+#   BLF_CACHE_VERSION: every cache type (tvcol 1D black, standard and alternate smrow).
+#     3: 20-second sparse collateral and the masked-Legendre 1D black (PR 14), which altered
+#        cached values without a bump of the old version 2.
+#   ALT_SMEAR_CACHE_VERSION: alternate-smear caches only (``SMEARVER``).
+#     4: intermittently saturating pixels are masked on every cadence, which changes the
+#        anchors and flank estimates the alternate smear is built from.
+BLF_CACHE_VERSION: int = 3
+ALT_SMEAR_CACHE_VERSION: int = 4
 CadenceKind = Literal["2min", "20s"]
 
 
@@ -795,7 +805,7 @@ def write_onedblack_blf(
         )
 
     hdu1 = fits.BinTableHDU.from_columns(fits.ColDefs(cols), name="1DBLACK")
-    hdu1.header["BLFVER"] = (2, "Mundey -blf cache schema version")
+    hdu1.header["BLFVER"] = (BLF_CACHE_VERSION, "Mundey -blf cache algorithm version")
     if n_eff is not None:
         hdu1.header["NEFF"] = (float(n_eff), "Effective co-added frames")
     return _write_blf_hdul(dst_path, fits.HDUList([fits.PrimaryHDU(), hdu1]), stage_dir=stage_dir)
@@ -860,7 +870,7 @@ def write_smear_blf(
         )
 
     hdu1 = fits.BinTableHDU.from_columns(fits.ColDefs(cols), name="SMEAR")
-    hdu1.header["BLFVER"] = (2, "Mundey -blf cache schema version")
+    hdu1.header["BLFVER"] = (BLF_CACHE_VERSION, "Mundey -blf cache algorithm version")
     hdu1.header["SMEARMOD"] = (smear_mode, "Mundey smear estimation mode")
     if smear_mode == "alternate":
         hdu1.header["SMEARVER"] = (
