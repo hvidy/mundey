@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -14,6 +14,19 @@ from scipy.special import ndtri
 from ._precision import in_float64
 
 TESS_PARALLEL_SHIFTS: int = 2058  # 2048 imaging rows + 10 lower buffer rows into frame-store
+
+# Which stamp columns have their collateral smear replaced by a science-frame estimate:
+#   "legacy":     every column with saturated science pixels, saturated collateral smear, or a
+#                 bloom detection (the behaviour of ``SMEARVER <= 4``);
+#   "collateral": only columns whose collateral smear itself is saturated or flagged (plus
+#                 ``AlternateSmearConfig.collateral_margin_cols`` neighbours on each side).
+BleedSelection = Literal["legacy", "collateral"]
+
+# Smear source codes written to the per-column record (``SMEARSRC``).
+SMEAR_SRC_COLLATERAL: int = 0  # collateral smear used as measured
+SMEAR_SRC_ALTERNATE: int = 1  # replaced by the science-frame estimate
+SMEAR_SRC_UNRESOLVED: int = 2  # estimate failed; fallback value used and flagged
+SMEAR_SRC_NONE: int = -1  # column has no finite science data
 _HUBER_ROW_BUCKETS: tuple[int, ...] = (64, 256, 2048)
 
 # Exact variance of the sample median of n i.i.d. N(0, 1) variates for 1 <= n <= 20.
@@ -56,6 +69,10 @@ class AlternateSmearConfig:
     bleed_dilation_rows: int = 4
     min_clean_rows: int = 5
     flank_width: int = 3
+    bleed_selection: BleedSelection = "legacy"
+    # Columns either side of a saturated collateral-smear column that are estimated as well.
+    # Only used when ``bleed_selection == "collateral"``.
+    collateral_margin_cols: int = 1
 
 
 def _unit_normal_median_variance(n: np.ndarray | int) -> np.ndarray:
@@ -522,6 +539,17 @@ def _flank_gradient_4col(
     )
 
 
+def _nearest_anchor_col(
+    ok_side: np.ndarray, u_side: np.ndarray, xs_side: np.ndarray, min_rows: int
+) -> int:
+    """Nearest column (``xs_side`` is ordered nearest first) with >= ``min_rows`` usable rows."""
+    if xs_side.size == 0:
+        return -1
+    n_rows = np.sum(ok_side & np.any(np.isfinite(u_side), axis=0), axis=0)
+    hit = np.flatnonzero(n_rows >= min_rows)
+    return int(xs_side[hit[0]]) if hit.size > 0 else -1
+
+
 def _select_flank_side(
     ok_side: np.ndarray,
     xs_side: np.ndarray,
@@ -908,8 +936,12 @@ def _bridge_bleed_columns(
     precomputed_wing_excess: np.ndarray | None,
     allow_defer: bool = False,
     pedestal_rms_out: np.ndarray | None = None,
+    anchors_out: np.ndarray | None = None,
 ) -> tuple[list[int], list[int], np.ndarray | None]:
     """Bridge clean flank columns across bleeding columns and solve Huber smear locations.
+
+    If ``anchors_out`` (shape ``(nx, 2)``, integer) is given, row ``c`` receives the nearest
+    left and right anchor column of each solved column ``c`` (``-1`` where that side has none).
 
     ``m_err`` receives only the per-cadence, time-varying stochastic smear uncertainty
     (``loc_err^2 + flank_smear_var``). The static spatial flank-extrapolation pedestal on
@@ -1005,6 +1037,11 @@ def _bridge_bleed_columns(
             else:
                 unresolved_col_mask[c] = True
             continue
+        if anchors_out is not None:
+            anchors_out[c, 0] = _nearest_anchor_col(
+                ok_l_rev, u_l_rev, xs_l_rev, cfg.min_clean_rows
+            )
+            anchors_out[c, 1] = _nearest_anchor_col(ok_r, u_r_sub, xs_r, cfg.min_clean_rows)
 
         alpha = (float(c) - c_l) / np.where(both, c_r - c_l, 1.0)
         u_comb = np.where(
@@ -1185,6 +1222,232 @@ def _populate_unresolved_smear_fallback(
         m_err[:, c_unres] = np.where(fin_cad, np.hypot(safe_base, unres_smear_scale), np.nan)
 
 
+def select_contaminated_columns(
+    *,
+    sci_sat_cols: np.ndarray,
+    collat_sm_sat_cols: np.ndarray,
+    bloom_cols: np.ndarray,
+    config: AlternateSmearConfig,
+) -> np.ndarray:
+    """Return the columns whose collateral smear is replaced by a science-frame estimate.
+
+    ``"legacy"``: columns with saturated science pixels, saturated collateral smear, or a bloom
+    detection. ``"collateral"``: only columns whose collateral smear is itself saturated or
+    flagged, widened by ``config.collateral_margin_cols`` columns on each side. Saturated science
+    pixels and the bloom test are not evidence that the collateral smear is wrong: the smear rows
+    are read out separately from the stamp, so a column can saturate in the science frame while
+    its collateral smear is intact.
+    """
+    sm_sat = np.asarray(collat_sm_sat_cols, dtype=bool)
+    if config.bleed_selection == "legacy":
+        return np.asarray(sci_sat_cols, dtype=bool) | sm_sat | np.asarray(bloom_cols, dtype=bool)
+    if config.bleed_selection != "collateral":
+        raise ValueError(f"Unknown bleed_selection {config.bleed_selection!r}.")
+    selected = sm_sat.copy()
+    for step in range(1, max(int(config.collateral_margin_cols), 0) + 1):
+        selected[step:] |= sm_sat[:-step]
+        selected[:-step] |= sm_sat[step:]
+    return selected
+
+
+def _far_row_consistency(
+    *,
+    sci_pre_smear: np.ndarray,
+    safe_flat: np.ndarray,
+    m_used: np.ndarray,
+    clean_rows_2d: np.ndarray,
+    is_ref_col: np.ndarray,
+    good_cad: np.ndarray,
+    min_clean_rows: int,
+    far_fraction: float = 0.3,
+) -> np.ndarray:
+    """Independent per-cadence smear check from far-row floors, shape ``(n_t, nx)``.
+
+    For each column ``c`` take the nearest other reference column ``ref`` (valid collateral smear
+    and not contaminated). On the clean rows where the reference column's flat-normalised flux
+    ``u_ref = (sci - m_used) / flat`` is lowest (the ``far_fraction`` darkest rows, beyond the
+    halo), the science flux of column ``c`` minus ``flat_c * u_ref`` is a smear estimate for
+    ``c``: the sky and far halo are common to both columns and the smear is not. The result is
+    that estimate minus the smear actually used, so ``0`` means agreement. ``NaN`` where fewer
+    than ``min_clean_rows`` far rows exist. This is reported, never applied; it assumes the far
+    halo is equal in the two columns, so a halo wing across the stamp shows up as a difference.
+    """
+    n_t, ny, nx = sci_pre_smear.shape
+    out = np.full((n_t, nx), np.nan, dtype=np.float64)
+    ref_idx = np.flatnonzero(is_ref_col)
+    if ref_idx.size == 0 or not np.any(good_cad):
+        return out
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for c in range(nx):
+            others = ref_idx[ref_idx != c]
+            if others.size == 0:
+                continue
+            ref = int(others[np.argmin(np.abs(others - c))])
+            u_ref = (sci_pre_smear[:, :, ref] - m_used[:, ref][:, None]) / safe_flat[None, :, ref]
+            u_med = np.nanmedian(u_ref[good_cad], axis=0)
+            usable = clean_rows_2d[:, c] & clean_rows_2d[:, ref] & np.isfinite(u_med)
+            if int(np.sum(usable)) < min_clean_rows:
+                continue
+            far = usable & (u_med <= np.nanpercentile(u_med[usable], 100.0 * far_fraction))
+            if int(np.sum(far)) < min_clean_rows:
+                continue
+            est = np.nanmedian(
+                sci_pre_smear[:, far, c] - safe_flat[far, c][None, :] * u_ref[:, far], axis=1
+            )
+            out[:, c] = np.where(good_cad, est - m_used[:, c], np.nan)
+    return out
+
+
+def smear_source_codes(
+    *,
+    c_bleed_mask: np.ndarray,
+    unresolved_col_mask: np.ndarray,
+    m_used: np.ndarray,
+    cad_fin: np.ndarray,
+    col_has_fin: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per-column smear source codes (``SMEAR_SRC_*``, int8) and the "failed" column mask.
+
+    ``cad_fin`` ``(n_t, nx)`` marks the cadences, already restricted to the good ones, on which
+    a column has finite science data. A used smear that is missing on more than 20% of those
+    cadences is a failure, and is flagged ``SMEAR_SRC_UNRESOLVED`` rather than left as NaN.
+    """
+    n_fin = np.sum(cad_fin, axis=0)
+    n_missing = np.sum(cad_fin & ~np.isfinite(m_used), axis=0)
+    failed = unresolved_col_mask | ((n_fin > 0) & (5 * n_missing > n_fin))
+    src = np.where(c_bleed_mask, SMEAR_SRC_ALTERNATE, SMEAR_SRC_COLLATERAL).astype(np.int8)
+    src[failed] = SMEAR_SRC_UNRESOLVED
+    src[~col_has_fin] = SMEAR_SRC_NONE
+    return src, failed
+
+
+@dataclass(frozen=True)
+class SmearColumnRecord:
+    """Per-column record of the smear actually used. Arrays have shape ``(nx,)``.
+
+    ``source`` is ``SMEAR_SRC_*``. ``used`` and ``collateral`` are the sector-median smear used
+    and the sector-median measured collateral smear [e-/s]; ``pedestal`` is the static
+    flank-clamp pedestal RMS [e-/s] (``SMEARPED`` is its maximum). ``check`` is the median of the
+    far-row consistency difference (independent estimate minus the smear used, see
+    :func:`_far_row_consistency`) and ``check_rms`` its cadence-to-cadence scatter, both [e-/s],
+    ``NaN`` where no check was possible. ``anchor_left`` / ``anchor_right`` are the nearest
+    anchor CCD columns (1-based) of an estimated column, ``-1`` where none.
+    """
+
+    source: np.ndarray
+    used: np.ndarray
+    collateral: np.ndarray
+    pedestal: np.ndarray
+    check: np.ndarray
+    check_rms: np.ndarray
+    anchor_left: np.ndarray
+    anchor_right: np.ndarray
+
+
+def build_smear_column_record(
+    *,
+    m_used: np.ndarray,
+    collat: np.ndarray,
+    c_bleed_mask: np.ndarray,
+    unresolved_cols: np.ndarray,
+    cad_fin: np.ndarray,
+    good_cad: np.ndarray,
+    col_has_fin: np.ndarray,
+    pedestal_rate: np.ndarray,
+    consistency: np.ndarray,
+    anchors: np.ndarray,
+    rate_denom: np.ndarray,
+    cols_1based: np.ndarray,
+) -> SmearColumnRecord:
+    """Reduce the per-cadence smear arrays ``(n_t, nx)`` [e-/frame] to a per-column record.
+
+    ``rate_denom`` ``(nx,)`` converts e-/frame to e-/s. ``cad_fin`` marks cadences with finite
+    science data in each column; ``good_cad`` ``(n_t,)`` selects the cadences to summarise.
+    """
+    good = np.asarray(good_cad, dtype=bool)
+    src, _ = smear_source_codes(
+        c_bleed_mask=c_bleed_mask,
+        unresolved_col_mask=unresolved_cols,
+        m_used=m_used,
+        cad_fin=cad_fin & good[:, None],
+        col_has_fin=col_has_fin,
+    )
+
+    def _median(a: np.ndarray) -> np.ndarray:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            return np.nanmedian(np.where(good[:, None], a, np.nan), axis=0) / rate_denom
+
+    chk = np.where(good[:, None], consistency, np.nan)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        chk_med = np.nanmedian(chk, axis=0)
+        chk_rms = 1.4826 * np.nanmedian(np.abs(chk - chk_med[None, :]), axis=0)
+    cols = np.asarray(cols_1based, dtype=np.int64)
+
+    def _ccd_col(a: np.ndarray) -> np.ndarray:
+        return np.where(a >= 0, cols[np.clip(a, 0, None)], -1).astype(np.int32)
+
+    return SmearColumnRecord(
+        source=src,
+        used=_median(m_used).astype(np.float32),
+        collateral=_median(collat).astype(np.float32),
+        pedestal=np.asarray(pedestal_rate, dtype=np.float32),
+        check=(chk_med / rate_denom).astype(np.float32),
+        check_rms=(chk_rms / rate_denom).astype(np.float32),
+        anchor_left=_ccd_col(anchors[:, 0]),
+        anchor_right=_ccd_col(anchors[:, 1]),
+    )
+
+
+def _fill_column_record(
+    *,
+    source_out: np.ndarray | None,
+    consistency_out: np.ndarray | None,
+    c_bleed_mask: np.ndarray,
+    unresolved_col_mask: np.ndarray,
+    m_hat: np.ndarray,
+    sci_pre_smear: np.ndarray,
+    safe_flat: np.ndarray,
+    clean_rows_2d: np.ndarray,
+    strap_col_mask: np.ndarray,
+    col_has_fin: np.ndarray,
+    good_cad_mask: np.ndarray | None,
+    cfg: AlternateSmearConfig,
+) -> None:
+    """Fill the per-column record outputs (source code and far-row consistency check)."""
+    n_t = sci_pre_smear.shape[0]
+    good = (
+        np.asarray(good_cad_mask, dtype=bool)
+        if good_cad_mask is not None and np.any(good_cad_mask)
+        else np.ones(n_t, dtype=bool)
+    )
+    cad_fin = np.any(np.isfinite(sci_pre_smear), axis=1) & good[:, None]
+    src, failed = smear_source_codes(
+        c_bleed_mask=c_bleed_mask,
+        unresolved_col_mask=unresolved_col_mask,
+        m_used=m_hat,
+        cad_fin=cad_fin,
+        col_has_fin=col_has_fin,
+    )
+    if source_out is not None:
+        source_out[:] = src
+    if consistency_out is not None:
+        is_ref = (~c_bleed_mask) & (~failed) & col_has_fin
+        if np.any(is_ref & ~strap_col_mask):
+            is_ref &= ~strap_col_mask
+        consistency_out[:] = _far_row_consistency(
+            sci_pre_smear=sci_pre_smear,
+            safe_flat=safe_flat,
+            m_used=m_hat,
+            clean_rows_2d=clean_rows_2d,
+            is_ref_col=is_ref,
+            good_cad=good,
+            min_clean_rows=cfg.min_clean_rows,
+        )
+
+
 def _estimate_alternate_smear_stamp(
     *,
     sci_pre_smear: np.ndarray,
@@ -1208,6 +1471,9 @@ def _estimate_alternate_smear_stamp(
     collat_sm_sat_2d: np.ndarray | None = None,
     apply_unresolved_fallback: bool = True,
     pedestal_rms_out: np.ndarray | None = None,
+    source_out: np.ndarray | None = None,
+    consistency_out: np.ndarray | None = None,
+    anchors_out: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
     """Estimate concavity-guarded collateral-anchored smear ``M_hat`` across ``(N_t, nx)``.
 
@@ -1217,9 +1483,18 @@ def _estimate_alternate_smear_stamp(
     cadence-to-cadence noise, so it is excluded from ``m_err``. If ``pedestal_rms_out`` (shape
     ``(nx,)``) is given, it is filled in place with each column's sector-median pedestal RMS
     in the units of ``m_err`` (``0.0`` for unclamped and unsolved columns).
+
+    Which columns are estimated at all is set by ``config.bleed_selection`` (see
+    :func:`select_contaminated_columns`); the rest keep their collateral smear exactly. The
+    per-column record is returned through optional in-place outputs: ``source_out`` (``(nx,)``
+    int8, ``SMEAR_SRC_*``), ``consistency_out`` (``(n_t, nx)``, the far-row smear check minus
+    the smear used, see :func:`_far_row_consistency`) and ``anchors_out`` (``(nx, 2)`` int,
+    nearest left/right anchor column, ``-1`` if none).
     """
     if pedestal_rms_out is not None:
         pedestal_rms_out[:] = 0.0
+    if anchors_out is not None:
+        anchors_out[:] = -1
     cfg = config if config is not None else AlternateSmearConfig()
     n_t, ny, nx = sci_pre_smear.shape
     safe_flat = np.where(np.isfinite(flat_2d) & (flat_2d > 0.0), flat_2d, 1.0)
@@ -1263,7 +1538,14 @@ def _estimate_alternate_smear_stamp(
     if precomputed_bleed_mask is not None:
         c_bleed_mask = np.array(precomputed_bleed_mask, dtype=bool, copy=True) & col_has_fin
     else:
-        if collat_smear_stamp is not None:
+        # With a collateral smear and the "collateral" policy the bloom test cannot select a
+        # column, so skip it. Without a collateral smear (cutouts) only "legacy" is meaningful.
+        select_cfg = cfg
+        if collat_smear_stamp is None:
+            select_cfg = replace(cfg, bleed_selection="legacy")
+        if select_cfg.bleed_selection == "collateral":
+            col_has_bloom = np.zeros(nx, dtype=bool)
+        elif collat_smear_stamp is not None:
             sm_for_bloom = collat_smear_stamp[use_good]
             if collat_sm_sat_2d is not None:
                 sm_for_bloom = np.where(
@@ -1295,7 +1577,15 @@ def _estimate_alternate_smear_stamp(
                             clean_rows_2d,
                             coherent_spatial_err=coh_err,
                         )
-        c_bleed_mask = (col_has_sci_sat | col_has_sm_sat | col_has_bloom) & col_has_fin
+        c_bleed_mask = (
+            select_contaminated_columns(
+                sci_sat_cols=col_has_sci_sat,
+                collat_sm_sat_cols=col_has_sm_sat,
+                bloom_cols=col_has_bloom,
+                config=select_cfg,
+            )
+            & col_has_fin
+        )
 
     if collat_smear_stamp is not None:
         m_hat = np.array(collat_smear_stamp, dtype=np.float64, copy=True)
@@ -1315,8 +1605,23 @@ def _estimate_alternate_smear_stamp(
         m_hat = np.zeros((n_t, nx), dtype=np.float64)
         m_err = np.zeros((n_t, nx), dtype=np.float64)
 
+    record_args = {
+        "source_out": source_out,
+        "consistency_out": consistency_out,
+        "sci_pre_smear": sci_pre_smear,
+        "safe_flat": safe_flat,
+        "clean_rows_2d": clean_rows_2d,
+        "strap_col_mask": strap_col_mask,
+        "col_has_fin": col_has_fin,
+        "good_cad_mask": good_cad_mask,
+        "cfg": cfg,
+    }
     if not np.any(c_bleed_mask):
-        return m_hat, m_err, np.zeros(nx, dtype=bool), False
+        no_unres = np.zeros(nx, dtype=bool)
+        _fill_column_record(
+            c_bleed_mask=c_bleed_mask, unresolved_col_mask=no_unres, m_hat=m_hat, **record_args
+        )
+        return m_hat, m_err, no_unres, False
 
     indep_m_var = m_err * m_err
     shared_off_var = np.zeros(n_t, dtype=np.float64)
@@ -1344,7 +1649,11 @@ def _estimate_alternate_smear_stamp(
         bloom_detect_cube=bloom_detect_cube,
     )
     if not np.any(c_bleed_mask):
-        return m_hat, m_err, np.zeros(nx, dtype=bool), zero_floor_clamped
+        no_unres = np.zeros(nx, dtype=bool)
+        _fill_column_record(
+            c_bleed_mask=c_bleed_mask, unresolved_col_mask=no_unres, m_hat=m_hat, **record_args
+        )
+        return m_hat, m_err, no_unres, zero_floor_clamped
 
     u_anchor_all = (sci_pre_smear - m_hat[:, None, :]) / safe_flat[None, :, :]
     m_hat[:, c_bleed_mask] = np.nan
@@ -1412,6 +1721,7 @@ def _estimate_alternate_smear_stamp(
                     precomputed_wing_excess=precomputed_wing_excess,
                     allow_defer=True,
                     pedestal_rms_out=pedestal_rms_out,
+                    anchors_out=anchors_out,
                 )
                 if not deferred_step:
                     pending_cols = []
@@ -1460,6 +1770,7 @@ def _estimate_alternate_smear_stamp(
                 precomputed_wing_excess=precomputed_wing_excess,
                 allow_defer=False,
                 pedestal_rms_out=pedestal_rms_out,
+                anchors_out=anchors_out,
             )
 
     cad_fin_any = np.any(np.isfinite(sci_pre_smear), axis=1)
@@ -1490,4 +1801,10 @@ def _estimate_alternate_smear_stamp(
             unres_smear_scale=unres_smear_scale,
         )
 
+    _fill_column_record(
+        c_bleed_mask=c_bleed_mask,
+        unresolved_col_mask=unresolved_col_mask,
+        m_hat=m_hat,
+        **record_args,
+    )
     return m_hat, m_err, unresolved_col_mask, zero_floor_clamped

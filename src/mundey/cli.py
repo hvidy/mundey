@@ -124,9 +124,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("-o", "--output", type=str, required=True, help="Output FITS path.")
     p_cal.add_argument(
         "--smear",
-        choices=("automatic", "standard", "alternate"),
+        choices=("automatic", "standard", "alternate", "alternate_collateral"),
         default="automatic",
-        help="Smear estimation mode (default: automatic).",
+        help=(
+            "Smear estimation mode (default: automatic). 'alternate_collateral' and, when it "
+            "resolves to the alternate estimator, 'automatic' replace the collateral smear only "
+            "where it is itself saturated or flagged; 'alternate' uses the older, broader "
+            "column selection."
+        ),
     )
     p_cal.add_argument(
         "--cadence-match",

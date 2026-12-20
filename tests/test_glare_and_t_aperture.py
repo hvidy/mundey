@@ -92,7 +92,7 @@ def test_perigee_glare_full_and_subsector_slice_preserve_live_halo_pixels(
         bundle.tpf_path,
         ddir=bundle.ddir,
         cache_dir=cache_alt,
-        smear="alternate",
+        smear="alternate_collateral",  # what "automatic" selects by default
         chunk_rows=17,
         offline=True,
     )

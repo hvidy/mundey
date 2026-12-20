@@ -44,6 +44,7 @@ from ._contract import (
 )
 from ._precision import in_float64
 from .archive import (
+    ALT_COLS_FIELDS,
     ALT_SMEAR_CACHE_VERSION,
     BLF_CACHE_VERSION,
     DEFAULT_CHUNK_ROWS,
@@ -62,8 +63,11 @@ from .archive import (
     write_smear_blf,
 )
 from .smear import (
+    SMEAR_SRC_NONE,
     TESS_PARALLEL_SHIFTS,
     AlternateSmearConfig,
+    BleedSelection,
+    SmearColumnRecord,
     _build_clean_rows_2d,
     _detect_bloom_columns,  # noqa: F401
     _dilate_vertical_bool,
@@ -73,13 +77,34 @@ from .smear import (
     _select_bucket,
     _solve_huber_smear_location,  # noqa: F401
     _unit_normal_median_variance,
+    build_smear_column_record,
+    select_contaminated_columns,
 )
 
 _MISSING = object()
 
 CadenceMatchMode = Literal["cadenceno", "positional"]
 MissingCadenceMode = Literal["nan", "error"]
-SmearMode = Literal["automatic", "standard", "alternate"]
+SmearMode = Literal["automatic", "standard", "alternate", "alternate_collateral"]
+_SMEAR_MODES: tuple[str, ...] = ("automatic", "standard", "alternate", "alternate_collateral")
+
+# Which columns the alternate estimator replaces when ``smear="automatic"`` resolves to it.
+# ``smear="alternate"`` is always "legacy" and ``smear="alternate_collateral"`` is always
+# "collateral" (see ``mundey.smear.select_contaminated_columns``). Changing the default for
+# automatic mode is this one line. "collateral" (the default) replaces the collateral smear only
+# where it is itself saturated or flagged; "legacy" is the older rule (any saturated science
+# pixel, saturated collateral smear, or bloom detection), still available as ``smear="alternate"``.
+AUTOMATIC_BLEED_SELECTION: BleedSelection = "collateral"
+
+
+def _bleed_selection_for(smear: str) -> BleedSelection:
+    """Column-selection policy implied by the user-facing ``smear`` mode."""
+    if smear == "alternate_collateral":
+        return "collateral"
+    if smear == "alternate":
+        return "legacy"
+    return AUTOMATIC_BLEED_SELECTION
+
 
 OUTPUT_ORDER: tuple[str, str, str, str] = ("A", "B", "C", "D")
 OUTPUT_BOUNDS_0BASED: dict[str, tuple[int, int, int, int]] = {
@@ -1560,6 +1585,7 @@ def _smear_cache_matches_cutout(
     *,
     cadence_match: str = "cadenceno",
     source_mask_digest: str = "NONE",
+    bleed_selection: str | None = None,
 ) -> bool:
     # Every cache type, standard or alternate, must come from the current algorithm.
     if not _cache_version_is_current(hdr, "BLFVER", BLF_CACHE_VERSION):
@@ -1577,6 +1603,8 @@ def _smear_cache_matches_cutout(
         if str(hdr.get("SMEARMOD", "")).strip() != "alternate" or cutout_bounds is None:
             return False
         if not _cache_version_is_current(hdr, "SMEARVER", ALT_SMEAR_CACHE_VERSION):
+            return False
+        if bleed_selection is not None and str(hdr.get("SMEARSEL", "")).strip() != bleed_selection:
             return False
         for key, val in zip(("CRVAL1P", "CUTNX", "CRVAL2P", "CUTNY"), cutout_bounds, strict=True):
             if key not in hdr or int(hdr[key]) != int(val):
@@ -1611,6 +1639,7 @@ def _find_valid_smrow_blf(
     required_cadenceno: np.ndarray | None = None,
     cadence_match: CadenceMatchMode = "cadenceno",
     source_mask_digest: str = "NONE",
+    bleed_selection: str | None = None,
 ) -> Path | None:
     req_cad = (
         np.asarray(required_cadenceno, dtype=np.int64) if required_cadenceno is not None else None
@@ -1627,9 +1656,10 @@ def _find_valid_smrow_blf(
                 cutout_bounds,
                 cadence_match=cadence_match,
                 source_mask_digest=source_mask_digest,
+                bleed_selection=bleed_selection,
             ):
                 continue
-            if require_alt_unres and "ALT_UNRES" not in hdul:
+            if require_alt_unres and ("ALT_UNRES" not in hdul or "ALT_COLS" not in hdul):
                 continue
             if req_cad is not None:
                 if "CADENCENO" not in (hdul[1].columns.names or ()):
@@ -1653,6 +1683,7 @@ def _alt_blf_has_more_cadences(
     *,
     cadence_match: CadenceMatchMode = "cadenceno",
     source_mask_digest: str = "NONE",
+    bleed_selection: str | None = None,
 ) -> bool:
     if not path.is_file():
         return False
@@ -1668,6 +1699,7 @@ def _alt_blf_has_more_cadences(
                 cutout_bounds,
                 cadence_match=cadence_match,
                 source_mask_digest=source_mask_digest,
+                bleed_selection=bleed_selection,
             )
         ):
             return len(hdul[1].data["CADENCENO"]) > n_new
@@ -1924,6 +1956,10 @@ class _CalibrationContext:
     # Per-column static flank-clamp smear pedestal systematic [e-/s], set by the cold alternate
     # pass or restored from ``-alt-`` cache headers; ``None`` until an alternate smear is known.
     smear_ped_rate_cols: np.ndarray | None = None
+    # Column-selection policy of the alternate estimator in this run, and the per-column record
+    # of the smear actually used (set by the cold pass or restored from the ``-alt-`` caches).
+    bleed_selection: BleedSelection = "legacy"
+    smear_record: SmearColumnRecord | None = None
 
 
 def _max_smear_ped(ped_cols: np.ndarray | None) -> float:
@@ -2116,6 +2152,47 @@ def _output_slice_bounds(ctx: _CalibrationContext, out: str) -> tuple[int, int, 
     return c0_loc, c1_loc, sm_c0, sm_c0 + (c1_loc - c0_loc)
 
 
+def _empty_record_arrays(n: int) -> dict[str, np.ndarray]:
+    """Blank per-column record arrays keyed by ``ALT_COLS_FIELDS`` name, ``n`` columns long."""
+    out: dict[str, np.ndarray] = {}
+    for name, fmt, _ in ALT_COLS_FIELDS:
+        if fmt == "I":
+            out[name] = np.full(n, SMEAR_SRC_NONE, dtype=np.int16)
+        elif fmt == "J":
+            out[name] = np.full(n, -1, dtype=np.int32)
+        else:
+            out[name] = np.full(n, np.nan, dtype=np.float32)
+    return out
+
+
+def _record_from_arrays(arrays: dict[str, np.ndarray]) -> SmearColumnRecord:
+    """Rebuild a :class:`SmearColumnRecord` from ``ALT_COLS_FIELDS``-keyed arrays."""
+    return SmearColumnRecord(
+        source=arrays["SMEARSRC"].astype(np.int8),
+        used=arrays["SMEAR_USED"],
+        collateral=arrays["SMEAR_COLLAT"],
+        pedestal=arrays["SMEAR_PED"],
+        check=arrays["SMEAR_CHK"],
+        check_rms=arrays["SMEAR_CHKRMS"],
+        anchor_left=arrays["ANCH_L"],
+        anchor_right=arrays["ANCH_R"],
+    )
+
+
+def _record_to_arrays(rec: SmearColumnRecord) -> dict[str, np.ndarray]:
+    """Inverse of :func:`_record_from_arrays`."""
+    return {
+        "SMEARSRC": rec.source.astype(np.int16),
+        "SMEAR_USED": rec.used,
+        "SMEAR_COLLAT": rec.collateral,
+        "SMEAR_PED": rec.pedestal,
+        "SMEAR_CHK": rec.check,
+        "SMEAR_CHKRMS": rec.check_rms,
+        "ANCH_L": rec.anchor_left,
+        "ANCH_R": rec.anchor_right,
+    }
+
+
 def _try_load_alt_caches(
     ctx: _CalibrationContext,
     *,
@@ -2137,6 +2214,7 @@ def _try_load_alt_caches(
             required_cadenceno=ctx.tpf_cad,
             cadence_match=cadence_match,
             source_mask_digest=ctx.srcmask_digest,
+            bleed_selection=ctx.bleed_selection,
         )
         if found is None:
             empty = np.empty((0, 0), dtype=np.float64)
@@ -2148,7 +2226,7 @@ def _try_load_alt_caches(
     err_stamp = np.full((ctx.n_tpf, ctx.nx), np.nan, dtype=np.float64)
     unres_cols = np.zeros(ctx.nx, dtype=bool)
     alt_all_matched = np.ones(ctx.n_tpf, dtype=bool)
-    ped_cols = np.zeros(ctx.nx, dtype=np.float64)
+    rec_arrays = _empty_record_arrays(ctx.nx)
 
     for out in ctx.unique_outputs:
         c0, c1, sm_c0, sm_c1 = _output_slice_bounds(ctx, out)
@@ -2179,10 +2257,14 @@ def _try_load_alt_caches(
                 alt_matched[:, None], alt_err_512[:, sm_c0:sm_c1], np.nan
             )
             unres_cols[c0:c1] = np.asarray(alt_hdul["ALT_UNRES"].data, dtype=bool)[sm_c0:sm_c1]
-            with contextlib.suppress(TypeError, ValueError):
-                ped_cols[c0:c1] = float(alt_hdu1.header.get("SMEARPED", 0.0))
+            cols_tbl = alt_hdul["ALT_COLS"].data
+            for name, _, _ in ALT_COLS_FIELDS:
+                rec_arrays[name][c0:c1] = np.asarray(cols_tbl[name])[sm_c0:sm_c1]
 
-    ctx.smear_ped_rate_cols = ped_cols
+    ctx.smear_record = _record_from_arrays(rec_arrays)
+    ctx.smear_ped_rate_cols = np.where(
+        np.isfinite(rec_arrays["SMEAR_PED"]), rec_arrays["SMEAR_PED"], 0.0
+    ).astype(np.float64)
     return True, sm_stamp, err_stamp, unres_cols, alt_all_matched
 
 
@@ -3189,6 +3271,10 @@ def _persist_alt_caches(
         alt_err_512[:, sm_c0:sm_c1] = m_err_stamp[:, c0:c1]
         alt_unres_512 = np.zeros(512, dtype=bool)
         alt_unres_512[sm_c0:sm_c1] = unresolved_cols[c0:c1]
+        alt_cols_512 = _empty_record_arrays(512)
+        if ctx.smear_record is not None:
+            for name, arr in _record_to_arrays(ctx.smear_record).items():
+                alt_cols_512[name][sm_c0:sm_c1] = arr[c0:c1]
 
         spec = CollateralSpec(
             ctx.sector, ctx.camera, ctx.ccd, out, ctx.cadence_kind, ctx.tpf_parts, ctx.ticid
@@ -3211,6 +3297,7 @@ def _persist_alt_caches(
             len(ctx.tpf_cad),
             cadence_match=cadence_match,
             source_mask_digest=ctx.srcmask_digest,
+            bleed_selection=ctx.bleed_selection,
         ):
             continue
         try:
@@ -3231,6 +3318,8 @@ def _persist_alt_caches(
                 smear_ped=_max_smear_ped(
                     ctx.smear_ped_rate_cols[c0:c1] if ctx.smear_ped_rate_cols is not None else None
                 ),
+                bleed_selection=ctx.bleed_selection,
+                alt_cols=alt_cols_512,
             )
         except OSError as exc:
             if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
@@ -3287,6 +3376,32 @@ def _write_calibrated_chunk(
         hdu1.data["FLUX_ERR"][t0:t1] = cal_flux_err.astype(np.float32)
 
 
+SMEAR_COLS_EXTNAME: str = "SMEAR_COLS"
+
+
+def write_smear_columns_extension(
+    hdul: fits.HDUList, record: SmearColumnRecord, cols_1based: np.ndarray
+) -> None:
+    """Write (or replace) the ``SMEAR_COLS`` extension: one row per stamp column.
+
+    ``SMEARSRC`` is 0 collateral, 1 alternate (science-frame estimate), 2 unresolved (fallback
+    value, also flagged in ``PIXEL_QUALITY``), -1 no data. ``SMEAR_USED`` and ``SMEAR_COLLAT``
+    are the sector-median smear used and measured collateral smear [e-/s]; ``SMEAR_PED`` the
+    static flank-clamp pedestal RMS [e-/s]; ``SMEAR_CHK`` / ``SMEAR_CHKRMS`` the median and
+    scatter of the far-row consistency check (independent estimate minus smear used) [e-/s];
+    ``ANCH_L`` / ``ANCH_R`` the nearest anchor CCD columns of an estimated column.
+    """
+    arrays = _record_to_arrays(record)
+    cols = [fits.Column(name="COLUMN", format="J", array=np.asarray(cols_1based, dtype=np.int32))]
+    for name, fmt, unit in ALT_COLS_FIELDS:
+        cols.append(fits.Column(name=name, format=fmt, unit=unit or None, array=arrays[name]))
+    ext = fits.BinTableHDU.from_columns(fits.ColDefs(cols), name=SMEAR_COLS_EXTNAME)
+    if SMEAR_COLS_EXTNAME in hdul:
+        hdul[SMEAR_COLS_EXTNAME] = ext
+    else:
+        hdul.append(ext)
+
+
 def _finalize_calibrated_hdulist(
     ctx: _CalibrationContext,
     *,
@@ -3320,6 +3435,9 @@ def _finalize_calibrated_hdulist(
             round(_max_smear_ped(ctx.smear_ped_rate_cols), 4),
             "Static flank-clamp smear pedestal sys [e-/s]",
         )
+        hdul[0].header["SMEARSEL"] = (ctx.bleed_selection, "Columns estimated: legacy|collateral")
+        if ctx.smear_record is not None:
+            write_smear_columns_extension(hdul, ctx.smear_record, ctx.cols_1based)
     if target_obj is not None:
         meta_dict = getattr(getattr(target_obj, "meta", None), "_dict", None)
         if isinstance(meta_dict, dict):
@@ -3487,11 +3605,22 @@ def _run_cold_alternate_pass(
         row0_1based=ctx.row0_1based,
         row_smear_weight=_frame_transfer_row_weight(ctx.hdul[0].header, ctx.hdul[1].header),
         saturation_limit=float(np.mean(max_e_per_frame_list)) if max_e_per_frame_list else None,
+        bleed_selection=ctx.bleed_selection,
     )
-    c_bleed_mask = np.any(raw_sat_2d, axis=0) | collat_sm_sat_cols | col_has_bloom
+    c_bleed_mask = select_contaminated_columns(
+        sci_sat_cols=np.any(raw_sat_2d, axis=0),
+        collat_sm_sat_cols=collat_sm_sat_cols,
+        bloom_cols=col_has_bloom,
+        config=alt_cfg,
+    )
     # Static flank-clamp pedestal RMS per column [e-/frame]; chunk-wise sector medians merge by max.
     ped_rms = np.zeros(ctx.nx, dtype=np.float64)
     chunk_ped = np.zeros(ctx.nx, dtype=np.float64)
+    # Per-column record inputs: far-row consistency check [e-/frame] and nearest anchor columns.
+    check_all = np.full((ctx.n_tpf, ctx.nx), np.nan, dtype=np.float64)
+    anchors_all = np.full((ctx.nx, 2), -1, dtype=np.int64)
+    chunk_anchors = np.full((ctx.nx, 2), -1, dtype=np.int64)
+    good_clean = good_cad & (~wide_glare_cad)
 
     if single_chunk_cache is not None:
         e_all, sig_all, sat_all = single_chunk_cache
@@ -3518,8 +3647,24 @@ def _run_cold_alternate_pass(
             finite_mask_2d=any_finite_2d,
             collat_sm_sat_2d=collat_sm_sat_2d,
             pedestal_rms_out=ped_rms,
+            consistency_out=check_all,
+            anchors_out=anchors_all,
         )
         ctx.smear_ped_rate_cols = ped_rms / smear_rate_denom[0]
+        ctx.smear_record = build_smear_column_record(
+            m_used=m_hat_stamp,
+            collat=collat_smear_stamp,
+            c_bleed_mask=c_bleed_mask,
+            unresolved_cols=unresolved_cols,
+            cad_fin=np.any(np.isfinite(e_masked), axis=1),
+            good_cad=good_clean,
+            col_has_fin=any_finite_2d.any(axis=0),
+            pedestal_rate=ctx.smear_ped_rate_cols,
+            consistency=check_all,
+            anchors=anchors_all,
+            rate_denom=smear_rate_denom[0],
+            cols_1based=ctx.cols_1based,
+        )
         if np.any(wide_glare_cad):
             m_hat_stamp[wide_glare_cad, :] = np.nan
             m_err_stamp[wide_glare_cad, :] = np.nan
@@ -3583,8 +3728,11 @@ def _run_cold_alternate_pass(
             collat_sm_sat_2d=collat_sm_sat_2d[t0:t1],
             apply_unresolved_fallback=False,
             pedestal_rms_out=chunk_ped,
+            consistency_out=check_all[t0:t1],
+            anchors_out=chunk_anchors,
         )
         ped_rms = np.maximum(ped_rms, chunk_ped)
+        anchors_all = np.where(anchors_all < 0, chunk_anchors, anchors_all)
         if np.any(glare_c):
             mh_c[glare_c, :] = np.nan
             me_c[glare_c, :] = np.nan
@@ -3674,6 +3822,20 @@ def _run_cold_alternate_pass(
                 transient_mask_c=trans_c,
             )
 
+    ctx.smear_record = build_smear_column_record(
+        m_used=m_hat_stamp,
+        collat=collat_smear_stamp,
+        c_bleed_mask=c_bleed_mask,
+        unresolved_cols=unresolved_cols,
+        cad_fin=cad_fin_all,
+        good_cad=good_clean,
+        col_has_fin=any_finite_2d.any(axis=0),
+        pedestal_rate=ctx.smear_ped_rate_cols,
+        consistency=check_all,
+        anchors=anchors_all,
+        rate_denom=smear_rate_denom[0],
+        cols_1based=ctx.cols_1based,
+    )
     return m_hat_stamp, m_err_stamp, cal_smear_err, unresolved_cols
 
 
@@ -3880,9 +4042,10 @@ def _recalibrate_hdulist_inplace(
     target_obj: Any = None,
 ) -> None:
     """Execute the chunked v2.0 calibration pipeline on ``hdul`` in place."""
-    if smear not in ("automatic", "standard", "alternate"):
+    if smear not in _SMEAR_MODES:
         raise ValueError(
-            f"Invalid smear mode {smear!r}; expected 'automatic', 'standard', or 'alternate'."
+            f"Invalid smear mode {smear!r}; expected 'automatic', 'standard', 'alternate', "
+            "or 'alternate_collateral'."
         )
     if cadence_match not in ("cadenceno", "positional"):
         raise ValueError(
@@ -3909,8 +4072,9 @@ def _recalibrate_hdulist_inplace(
     eff_smear: Literal["standard", "alternate"] = (
         ("alternate" if (ctx.y1_ccd0 + ctx.ny >= 2048) else "standard")
         if smear == "automatic"
-        else smear  # type: ignore[assignment]
+        else ("alternate" if smear == "alternate_collateral" else smear)  # type: ignore[assignment]
     )
+    ctx.bleed_selection = _bleed_selection_for(smear)
     if verbose:
         print(
             f"Recalibrating Sector {ctx.sector} Camera {ctx.camera} CCD {ctx.ccd} "
@@ -4163,6 +4327,15 @@ def recalibrate_tpf(
     (``SCATTERED_LIGHT_QUALITY_BIT`` = 4096) in the per-cadence ``QUALITY`` column.
     Sparse SPOC ``RAW_CNTS == -1`` pixels remain ``NaN`` without poisoning ``smear="alternate"``
     flank bridging, and unanchored bleed columns always stamp ``PixelQuality.SMEAR_UNRESOLVED``.
+
+    ``smear="alternate_collateral"`` runs the alternate estimator only on columns whose collateral
+    smear is itself saturated or flagged (plus ``collateral_margin_cols`` neighbours); all other
+    columns keep their measured collateral smear exactly. ``smear="automatic"`` uses this same
+    collateral-first selection whenever it resolves to the alternate estimator
+    (``AUTOMATIC_BLEED_SELECTION``); ``smear="alternate"`` keeps the older, broader selection
+    (saturated science pixels, saturated collateral smear, or a bloom detection). Whenever the
+    alternate estimator ran, the product carries a ``SMEAR_COLS`` extension with the per-column
+    record (see :func:`write_smear_columns_extension`).
     """
     cfg = config if config is not None else CalibrationConfig()
     hdul, src_path, quality_bitmask = _clone_input_tpf(tpf)
