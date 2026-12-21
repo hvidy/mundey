@@ -134,6 +134,7 @@ class CalibrationConfig:
     strict_hpc: bool = False
     chunk_rows: int = DEFAULT_CHUNK_ROWS
     verbose: bool = False
+    strap_buffer_px: int = 2
 
 
 @dataclass(frozen=True)
@@ -170,6 +171,20 @@ def strap_mask_for_rawx_columns(cols_1based: np.ndarray, *, buffer_px: int = 2) 
     cols = np.asarray(cols_1based, dtype=np.int64)[:, np.newaxis]
     dist = np.min(np.abs(cols - CCID80_STRAP_COLS_RAWX_1BASED[np.newaxis, :]), axis=1)
     return np.asarray(dist <= int(buffer_px), dtype=bool)
+
+
+def _validate_strap_buffer_px(strap_buffer_px: Any) -> int:
+    """Validate ``strap_buffer_px`` is an integer (not ``bool``) in ``0..8``."""
+    if isinstance(strap_buffer_px, bool | np.bool_) or not isinstance(
+        strap_buffer_px, int | np.integer
+    ):
+        raise ValueError(
+            f"Invalid strap_buffer_px={strap_buffer_px!r}; expected an integer in 0..8."
+        )
+    val = int(strap_buffer_px)
+    if not (0 <= val <= 8):
+        raise ValueError(f"Invalid strap_buffer_px={val}; expected an integer in 0..8.")
+    return val
 
 
 def _build_orthonormal_legendre_basis(n_rows: int, max_degree: int) -> np.ndarray:
@@ -1586,6 +1601,7 @@ def _smear_cache_matches_cutout(
     cadence_match: str = "cadenceno",
     source_mask_digest: str = "NONE",
     bleed_selection: str | None = None,
+    strap_buffer_px: int = 2,
 ) -> bool:
     # Every cache type, standard or alternate, must come from the current algorithm.
     if not _cache_version_is_current(hdr, "BLFVER", BLF_CACHE_VERSION):
@@ -1605,6 +1621,14 @@ def _smear_cache_matches_cutout(
         if not _cache_version_is_current(hdr, "SMEARVER", ALT_SMEAR_CACHE_VERSION):
             return False
         if bleed_selection is not None and str(hdr.get("SMEARSEL", "")).strip() != bleed_selection:
+            return False
+        raw_strap_buf = hdr.get("STRAPBUF", 2)
+        if isinstance(raw_strap_buf, bool | np.bool_):
+            return False
+        try:
+            if int(raw_strap_buf) != int(strap_buffer_px):
+                return False
+        except (TypeError, ValueError):
             return False
         for key, val in zip(("CRVAL1P", "CUTNX", "CRVAL2P", "CUTNY"), cutout_bounds, strict=True):
             if key not in hdr or int(hdr[key]) != int(val):
@@ -1640,6 +1664,7 @@ def _find_valid_smrow_blf(
     cadence_match: CadenceMatchMode = "cadenceno",
     source_mask_digest: str = "NONE",
     bleed_selection: str | None = None,
+    strap_buffer_px: int = 2,
 ) -> Path | None:
     req_cad = (
         np.asarray(required_cadenceno, dtype=np.int64) if required_cadenceno is not None else None
@@ -1657,6 +1682,7 @@ def _find_valid_smrow_blf(
                 cadence_match=cadence_match,
                 source_mask_digest=source_mask_digest,
                 bleed_selection=bleed_selection,
+                strap_buffer_px=strap_buffer_px,
             ):
                 continue
             if require_alt_unres and ("ALT_UNRES" not in hdul or "ALT_COLS" not in hdul):
@@ -1684,6 +1710,7 @@ def _alt_blf_has_more_cadences(
     cadence_match: CadenceMatchMode = "cadenceno",
     source_mask_digest: str = "NONE",
     bleed_selection: str | None = None,
+    strap_buffer_px: int = 2,
 ) -> bool:
     if not path.is_file():
         return False
@@ -1700,6 +1727,7 @@ def _alt_blf_has_more_cadences(
                 cadence_match=cadence_match,
                 source_mask_digest=source_mask_digest,
                 bleed_selection=bleed_selection,
+                strap_buffer_px=strap_buffer_px,
             )
         ):
             return len(hdul[1].data["CADENCENO"]) > n_new
@@ -1960,6 +1988,7 @@ class _CalibrationContext:
     # of the smear actually used (set by the cold pass or restored from the ``-alt-`` caches).
     bleed_selection: BleedSelection = "legacy"
     smear_record: SmearColumnRecord | None = None
+    strap_buffer_px: int = 2
 
 
 def _max_smear_ped(ped_cols: np.ndarray | None) -> float:
@@ -2049,6 +2078,7 @@ def _resolve_calibration_context(
     verbose: bool,
     quality_bitmask: Any,
     target_obj: Any,
+    strap_buffer_px: int = 2,
 ) -> _CalibrationContext:
     hdr0, hdu1, hdr2 = hdul[0].header, hdul[1], hdul[2].header
     hdr1 = hdu1.header
@@ -2138,10 +2168,11 @@ def _resolve_calibration_context(
         raw_null_val=_raw_cnts_null_val(hdu1),
         source_mask_2d=source_mask_2d,
         srcmask_digest=_source_mask_digest(source_mask_2d),
-        strap_col_mask=strap_mask_for_rawx_columns(cols_1based, buffer_px=2),
+        strap_col_mask=strap_mask_for_rawx_columns(cols_1based, buffer_px=strap_buffer_px),
         quality_mask=_compute_quality_mask(
             hdu1, quality_bitmask=quality_bitmask, target_obj=target_obj
         ),
+        strap_buffer_px=strap_buffer_px,
     )
 
 
@@ -2215,6 +2246,7 @@ def _try_load_alt_caches(
             cadence_match=cadence_match,
             source_mask_digest=ctx.srcmask_digest,
             bleed_selection=ctx.bleed_selection,
+            strap_buffer_px=ctx.strap_buffer_px,
         )
         if found is None:
             empty = np.empty((0, 0), dtype=np.float64)
@@ -3298,6 +3330,7 @@ def _persist_alt_caches(
             cadence_match=cadence_match,
             source_mask_digest=ctx.srcmask_digest,
             bleed_selection=ctx.bleed_selection,
+            strap_buffer_px=ctx.strap_buffer_px,
         ):
             continue
         try:
@@ -3319,6 +3352,7 @@ def _persist_alt_caches(
                     ctx.smear_ped_rate_cols[c0:c1] if ctx.smear_ped_rate_cols is not None else None
                 ),
                 bleed_selection=ctx.bleed_selection,
+                strap_buffer_px=ctx.strap_buffer_px,
                 alt_cols=alt_cols_512,
             )
         except OSError as exc:
@@ -3430,6 +3464,10 @@ def _finalize_calibrated_hdulist(
     )
     hdul[0].header["CADMATCH"] = (cadence_match, "Collateral cadence pairing mode")
     hdul[0].header["CADMISS"] = (int(n_missing), "Unmatched TPF cadences masked to NaN")
+    hdul[0].header["STRAPBUF"] = (
+        int(ctx.strap_buffer_px),
+        "Strap flag buffer, columns each side",
+    )
     if eff_smear == "alternate":
         hdul[0].header["SMEARPED"] = (
             round(_max_smear_ped(ctx.smear_ped_rate_cols), 4),
@@ -3443,6 +3481,7 @@ def _finalize_calibrated_hdulist(
         if isinstance(meta_dict, dict):
             meta_dict["CADMATCH"] = cadence_match
             meta_dict["CADMISS"] = int(n_missing)
+            meta_dict["STRAPBUF"] = int(ctx.strap_buffer_px)
 
 
 def _scan_pass1_bloom(
@@ -4040,6 +4079,7 @@ def _recalibrate_hdulist_inplace(
     verbose: bool = False,
     quality_bitmask: Any = "default",
     target_obj: Any = None,
+    strap_buffer_px: int = 2,
 ) -> None:
     """Execute the chunked v2.0 calibration pipeline on ``hdul`` in place."""
     if smear not in _SMEAR_MODES:
@@ -4055,6 +4095,7 @@ def _recalibrate_hdulist_inplace(
         raise ValueError(
             f"Invalid missing_cadence={missing_cadence!r}; expected 'nan' or 'error'."
         )
+    strap_buffer_px = _validate_strap_buffer_px(strap_buffer_px)
 
     ctx = _resolve_calibration_context(
         hdul,
@@ -4067,6 +4108,7 @@ def _recalibrate_hdulist_inplace(
         verbose=verbose,
         quality_bitmask=quality_bitmask,
         target_obj=target_obj,
+        strap_buffer_px=strap_buffer_px,
     )
     defer_auto_smear = (smear == "automatic") and (ctx.y1_ccd0 + ctx.ny < 2048)
     eff_smear: Literal["standard", "alternate"] = (
@@ -4310,6 +4352,7 @@ def recalibrate_tpf(
     strict_hpc: bool | None = None,
     chunk_rows: int | None = None,
     verbose: bool | None = None,
+    strap_buffer_px: int | None = None,
 ) -> lk.TargetPixelFile:
     """Recalibrate a TESS Target Pixel File from ``RAW_CNTS`` under ``HALOCVER = 1``.
 
@@ -4352,6 +4395,9 @@ def recalibrate_tpf(
         chunk_rows=chunk_rows if chunk_rows is not None else cfg.chunk_rows,
         verbose=verbose if verbose is not None else cfg.verbose,
         quality_bitmask=quality_bitmask,
+        strap_buffer_px=(
+            strap_buffer_px if strap_buffer_px is not None else cfg.strap_buffer_px
+        ),
     )
     out_tpf = lk.TessTargetPixelFile(hdul, quality_bitmask=quality_bitmask)
     if src_path is not None and hasattr(out_tpf, "path"):
@@ -4364,6 +4410,7 @@ def desmear_calibrated_cutout(
     *,
     saturation_flux_threshold: float = 1.0e5,
     verbose: bool = False,
+    strap_buffer_px: int = 2,
 ) -> lk.TargetPixelFile:
     """Repair collateral-bleed smear corruption on calibrated FFI cutouts (e.g. ``TessCut``).
 
@@ -4378,6 +4425,7 @@ def desmear_calibrated_cutout(
     the entire frame and set ``SCATTERED_LIGHT_QUALITY_BIT`` in ``QUALITY``.
     """
     hdul, src_path, quality_bitmask = _clone_input_tpf(tpf)
+    strap_buffer_px = _validate_strap_buffer_px(strap_buffer_px)
     hdr0, hdu1, hdr2 = hdul[0].header, hdul[1], hdul[2].header
     hdr1 = hdu1.header
 
@@ -4435,7 +4483,7 @@ def desmear_calibrated_cutout(
     cols_1based = np.arange(col0_1based, col0_1based + nx, dtype=np.int64)
     if np.all((cols_1based >= 45) & (cols_1based <= 2092)):
         col_outputs = tuple(output_for_rawx_col(int(c)) for c in cols_1based)
-        strap_col_mask = strap_mask_for_rawx_columns(cols_1based, buffer_px=2)
+        strap_col_mask = strap_mask_for_rawx_columns(cols_1based, buffer_px=strap_buffer_px)
     else:
         col_outputs = tuple("A" for _ in range(nx))
         strap_col_mask = np.zeros(nx, dtype=bool)
@@ -4556,6 +4604,10 @@ def desmear_calibrated_cutout(
     write_mundey_provenance(hdul, bkgsub=effective_bkgsub, smear_mode="cutout")
     hdul[0].header["CADMATCH"] = ("none", "Collateral cadence pairing mode")
     hdul[0].header["CADMISS"] = (0, "Unmatched TPF cadences masked to NaN")
+    hdul[0].header["STRAPBUF"] = (
+        int(strap_buffer_px),
+        "Strap flag buffer, columns each side",
+    )
     hdul[0].header["SMEARPED"] = (
         round(_max_smear_ped(cutout_ped_rms), 4),
         "Static flank-clamp smear pedestal sys [e-/s]",

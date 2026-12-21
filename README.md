@@ -72,6 +72,8 @@ clean_cutout = mundey.desmear_calibrated_cutout(cutout)
 - **Concavity-guarded `smear="alternate"`**: Bridges clean non-strap flank columns horizontally across bleeding columns and estimates column smear with inverse-wing-weighted MAD-scaled Huber IRLS so radial PSF-wing concavity ($\propto \Delta r^{-5}$) does not self-subtract stellar pulsations and sky background remains intact (`BKGSUB = False`, `FLUX_BKG = 0`).
 - **Slicing-safe uncertainties, transient glare masking & sparse-aperture safety**: Appends column-coherent `SMEAR_ERR` (`(N_raw, nx)`, `e-/s`) directly to `hdu[1]` (`PIXELS`) alongside total marginal `FLUX_ERR`, writes spatial `PIXEL_QUALITY` (`STRAP_COL`, `SAT_BLEED`, `SMEAR_UNRESOLVED`, `SOURCE_MASK`, `BKG_USED`) from recurrent/core-connected stellar bleed while masking transient perigee glare and per-cadence LDE-dilated spikes to `NaN`, and bridges sparse/T-shaped SPOC `RAW_CNTS == -1` apertures cleanly without `NaN` contamination.
 
+By default, `mundey` flags each TESS CCID-80 metal-strap column together with a conservative buffer of 2 columns on each side (`PixelQuality.STRAP_COL`), because strap columns and their immediate neighbours respond more strongly to scattered light. Pass `strap_buffer_px` (an integer from `0` to `8`, default `2`) to `recalibrate_tpf`, `CalibrationConfig`, `desmear_calibrated_cutout`, or `mundey calibrate --strap-buffer-px N` to adjust this half-width; the active value is recorded in the output primary header as `STRAPBUF` and keyed on alternate-smear `-alt-*-blf.fits` caches so caches built with a different width are never reused.
+
 The legacy `mundey_tpf` subclass remains available as a `@deprecated` compatibility shim wired onto the v2.0 engine:
 
 ```python
