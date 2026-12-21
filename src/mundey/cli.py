@@ -140,6 +140,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Collateral cadence pairing mode (default: cadenceno).",
     )
     p_cal.add_argument(
+        "--strap-buffer-px",
+        type=int,
+        default=2,
+        help="Strap flag buffer in columns on each side (0..8, default: 2).",
+    )
+    p_cal.add_argument(
         "--missing-cadence",
         choices=("nan", "error"),
         default="nan",
@@ -261,6 +267,7 @@ def _run_calibrate(args: argparse.Namespace) -> int:
             args.tpf,
             saturation_flux_threshold=args.saturation_threshold,
             verbose=args.verbose,
+            strap_buffer_px=args.strap_buffer_px,
         )
     else:
         cal_tpf = recalibrate_tpf(
@@ -273,6 +280,7 @@ def _run_calibrate(args: argparse.Namespace) -> int:
             offline=args.offline,
             strict_hpc=args.strict_hpc,
             verbose=args.verbose,
+            strap_buffer_px=args.strap_buffer_px,
         )
     with atomic_temp_path(out_path) as tmp:
         cal_tpf.to_fits(str(tmp), overwrite=True)

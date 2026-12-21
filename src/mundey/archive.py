@@ -849,12 +849,14 @@ def write_smear_blf(
     stage_dir: Path | None = None,
     smear_ped: float | None = None,
     bleed_selection: str | None = None,
+    strap_buffer_px: int = 2,
     alt_cols: dict[str, np.ndarray] | None = None,
 ) -> Path:
     """Atomically write a ``smrow-...-blf.fits`` cache with ``CADENCENO`` (``'J'``).
 
     ``bleed_selection`` (alternate mode only) is stored as ``SMEARSEL``: which columns were
-    estimated (``"legacy"`` or ``"collateral"``). ``alt_cols`` maps the ``ALT_COLS_FIELDS`` names
+    estimated (``"legacy"`` or ``"collateral"``). ``strap_buffer_px`` (alternate mode only) is
+    stored as ``STRAPBUF`` next to ``SMEARSEL``. ``alt_cols`` maps the ``ALT_COLS_FIELDS`` names
     to per-output-column arrays and is written as the ``ALT_COLS`` extension.
 
     ``smear_ped`` (alternate mode only) is stored as ``SMEARPED``, the static flank-clamp smear
@@ -903,6 +905,10 @@ def write_smear_blf(
         )
         if bleed_selection is not None:
             hdu1.header["SMEARSEL"] = (str(bleed_selection), "Columns estimated: legacy|collateral")
+        hdu1.header["STRAPBUF"] = (
+            int(strap_buffer_px),
+            "Strap flag buffer, columns each side",
+        )
         if smear_ped is not None:
             hdu1.header["SMEARPED"] = (
                 round(float(smear_ped), 4),
