@@ -2,6 +2,11 @@
 
 All notable changes to `mundey` are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Python 3.11 hang on 2- and 3-core machines (`_xla_workaround.py`)**: JAX 0.10.x, the newest JAX that installs on Python 3.11 (JAX 0.11 needs 3.12), can deadlock in its XLA CPU runtime when the intra-op thread pool has 2 or 3 threads: the process waits forever in `jax.device_get`. On JAX older than 0.11, importing `mundey` now adds `--xla_cpu_enable_concurrency_optimized_scheduler=false` to `XLA_FLAGS` (other flags are kept; a value you already set for this flag, either way, is never overridden). The flag is read when JAX starts its CPU backend, so it only helps if no JAX computation has run in the process before `mundey` is imported; if you start JAX yourself first, set it in the environment. JAX 0.11 and newer are left alone.
+
 ## [2.0.2] - 2026-12-17
 
 ### Added
