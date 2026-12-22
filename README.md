@@ -18,7 +18,7 @@ The steps are **`mundey`** (calibrate) → [`tessbkgd`](https://github.com/hvidy
 
 ## Install
 
-With Python 3.11 or 3.12:
+With Python 3.11 or 3.12. Use 3.12 if you also want `sippy`, which needs it.
 
 ```bash
 pip install "mundey[hpc] @ git+https://github.com/hvidy/mundey.git@v2.1.0"
@@ -28,9 +28,7 @@ You need `[hpc]` on a laptop too, to download calibration files from MAST. Plain
 
 ## Calibrate a star
 
-Use a 2-minute or 20-second target pixel file from MAST, which still holds the raw counts. The example below reads a short piece of the Sirius data. It comes with a clone of the repository, not with the installed package, so run the example inside [`notebooks/`](notebooks/). For your own star, `raw` is what `lightkurve` returns:
-
-`raw = lk.search_targetpixelfile("your star", author="SPOC", exptime=120).download()`
+Use a 2-minute or 20-second target pixel file from MAST, which still holds the raw counts. The example below reads a short piece of the Sirius data and needs no download. Its files come with a clone of the repository (`git clone https://github.com/hvidy/mundey.git`), not with the installed package, so run it inside [`mundey/notebooks/`](notebooks/).
 
 ```python
 import lightkurve as lk
@@ -38,21 +36,25 @@ import matplotlib.pyplot as plt
 import mundey
 
 raw = lk.read("tess2018349182459-s0006-0000000322899250-0126-s_tp.fits")
-calibrated = mundey.recalibrate_tpf(raw)
+calibrated = mundey.recalibrate_tpf(raw, ddir=".", offline=True)
 calibrated.to_fits("sirius_calibrated_tp.fits", overwrite=True)
 
 mundey.plot_diagnostics(calibrated, raw_tpf=raw)
 plt.show()
 ```
 
-The first run is slow. It downloads about 5 to 7 GB of calibration files from MAST and shows a progress bar for each file. This can take well over half an hour, and sometimes hours, depending on the connection to MAST. This happens once for each sector, camera and CCD quarter (the columns are read out in four blocks); other stars there reuse the files, from `~/.cache/tess_bright`. To download them beforehand, run `mundey prefetch --tpf FILE` on your target pixel file. If the connection drops, run it again: finished files are kept.
+The bundled calibration files are trimmed: 8 of the 100 cadences have none, so expect a warning and a `CADMISS` of 8.
+
+For your own star, leave out `ddir="."` and `offline=True`, and `mundey` downloads what it needs. Get `raw` with `lk.search_targetpixelfile("your star", author="SPOC", exptime=120).download()`.
+
+The first such run is slow. It downloads about 5 to 7 GB of calibration files from MAST and shows a progress bar for each file. This can take well over half an hour, and sometimes hours, depending on the connection to MAST. This happens once for each sector, camera and CCD quarter (the columns are read out in four blocks); other stars there reuse the files, from `~/.cache/tess_bright`. To download them beforehand, run `mundey prefetch --tpf FILE` on your target pixel file. If the connection drops, run it again: finished files are kept.
 
 ## Check the result
 
 The figure has three panels:
 
 - **Left**, the file as you got it. Dark stripes below the star are over-subtracted columns.
-- **Middle**, after `mundey`. The stripes should be gone. Red outlines are saturated pixels. Orange dashed lines are columns whose smear could not be repaired well. Cyan dotted lines are columns with metal straps behind them, which pick up more scattered light. `CADMISS` counts cadences with no calibration data: expect 0.
+- **Middle**, after `mundey`. The stripes should be gone. Red outlines are saturated pixels. Orange dashed lines are columns whose smear could not be repaired well. Cyan dotted lines are columns with metal straps behind them, which pick up more scattered light. `CADMISS` counts cadences with no calibration data: expect 0 for your own star.
 - **Right**, the level at the bottom of each column, mostly sky. It should be above zero and similar from column to column.
 
 Warnings:
@@ -71,7 +73,7 @@ A short piece of the file is a good first try: `mundey.recalibrate_tpf(raw[:2000
 ## Options
 
 - `cache_dir="..."` in `recalibrate_tpf`: keep calibration files somewhere with more room.
-- `ddir=".", offline=True` inside `notebooks/`: try the example with no download (8 cadences are then blank).
+- `ddir="..."` with `offline=True`: use calibration files you already have in that folder, and never download.
 - `mundey.desmear_calibrated_cutout(cutout)`: for TessCut cutouts, which have no raw counts.
 
 ## Where next
