@@ -14,7 +14,7 @@ Sirius in Sector 6 as delivered (11 columns by 1287 rows, squashed to fit). In t
 
 The same data after `mundey`: the white areas show faint sky again, and the saturated trails are yellow.
 
-The steps are **`mundey`** (calibrate) → [`tessbkgd`](https://github.com/hvidy/tessbkgd) (subtract the sky) → [`halophot`](https://github.com/hvidy/halophot) (light curve) → [`sippy`](https://github.com/benjaminpope/sippy) (power spectrum; a private repository, so ask for access).
+The steps are **`mundey`** (calibrate) → [`tessbkgd`](https://github.com/hvidy/tessbkgd) (subtract the sky) → [`halophot`](https://github.com/hvidy/halophot) (light curve) → [`sippy`](https://github.com/benjaminpope/sippy) (power spectrum; installed as `sippy-astro`).
 
 ## Install
 
@@ -76,7 +76,7 @@ A short piece of the file is a good first try: `mundey.recalibrate_tpf(raw[:2000
 
 ## Where next
 
-- [A very bright TESS star](https://github.com/hvidy/halophot/blob/dev/docs/bright-tess-star.md): all the steps, from pixels to light curve.
+- [A very bright TESS star](https://github.com/hvidy/halophot/blob/stable/docs/bright-tess-star.md): all the steps, from pixels to light curve.
 - [Technical notes](docs/technical-notes.md): how the calibration works.
 - [Running on a cluster](docs/hpc.md): the command line, and computers without internet.
 
