@@ -14,6 +14,7 @@ from mundey import recalibrate_tpf
 from mundey.archive import (
     S3_TESS_PUBLIC_ROOT,
     CollateralSpec,
+    _download_s3_to_path,
     find_all_cached_blf,
     iter_collateral_chunks,
     resolve_collateral_file,
@@ -591,7 +592,11 @@ def test_cli_prefetch_honours_1crv5p_build_alt_and_readonly_cache_mund_p2(
 
 
 class _SizedFakeS3FileSystem(FakeS3FileSystem):
-    """Fake whose file objects report their size, as ``s3fs`` files do."""
+    """Fake with file sizes and ranged reads, as ``s3fs`` has."""
+
+    def cat_ranges(self, keys, starts, ends, on_error="return"):
+        self.batches = [*getattr(self, "batches", []), list(zip(starts, ends, strict=True))]
+        return [self._files[k][s:e] for k, s, e in zip(keys, starts, ends, strict=True)]
 
     def open(self, key: str, mode: str = "rb") -> io.BytesIO:
         handle = super().open(key, mode)
@@ -604,7 +609,8 @@ def test_download_reports_each_new_file(tmp_path, capsys, monkeypatch, live):
     """A download shows a bar in a terminal and one line in a log; a cached file shows nothing."""
     monkeypatch.setattr("mundey.archive._stderr_is_live", lambda: live)
     name = "tess2018349182500-s0006-smrow-2-3-b-0126-s_col.fits"
-    monkeypatch.setattr("mundey.archive.DOWNLOAD_STEP_BYTES", 2_000_000)  # three reads
+    monkeypatch.setattr("mundey.archive.DOWNLOAD_PIECE_BYTES", 1_000_000)
+    monkeypatch.setattr("mundey.archive.DOWNLOAD_PIECES_AT_ONCE", 2)  # three batches
     payload = b"x" * 5_000_000
     fake_s3 = _SizedFakeS3FileSystem(
         {f"{S3_TESS_PUBLIC_ROOT}/ffi/s0006/2018/349/2-3/{name}": payload}
@@ -620,3 +626,31 @@ def test_download_reports_each_new_file(tmp_path, capsys, monkeypatch, live):
 
     resolve_collateral_file(spec, kind="smrow", cache_dir=tmp_path, s3_fs=fake_s3)
     assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("size", [0, 7, 10, 30, 35, 60, 65])
+def test_download_in_pieces_is_byte_identical(tmp_path, monkeypatch, size):
+    """Pieces of 10 bytes, three at once: every size comes back whole and in order."""
+    monkeypatch.setattr("mundey.archive.DOWNLOAD_PIECE_BYTES", 10)
+    monkeypatch.setattr("mundey.archive.DOWNLOAD_PIECES_AT_ONCE", 3)
+    payload = bytes(range(size))
+    fake_s3 = _SizedFakeS3FileSystem({"bucket/file.fits": payload})
+
+    path = _download_s3_to_path(fake_s3, "bucket/file.fits", tmp_path / "file.fits")
+
+    assert path.read_bytes() == payload
+    batches = getattr(fake_s3, "batches", [])
+    ranges = [r for batch in batches for r in batch]
+    assert all(len(batch) <= 3 for batch in batches)
+    assert [start for start, _ in ranges] == list(range(0, size, 10))
+    assert [end for _, end in ranges] == [min(s + 10, size) for s in range(0, size, 10)]
+
+
+def test_download_that_comes_up_short_leaves_no_file(tmp_path):
+    """A piece with bytes missing is an error, and neither the file nor its temporary is kept."""
+    fake_s3 = _SizedFakeS3FileSystem({"bucket/file.fits": b"x" * 100})
+    fake_s3.cat_ranges = lambda keys, starts, ends, on_error="return": [b"x" * 99]
+
+    with pytest.raises(OSError, match="99 of 100 bytes"):
+        _download_s3_to_path(fake_s3, "bucket/file.fits", tmp_path / "file.fits")
+    assert list(tmp_path.iterdir()) == []

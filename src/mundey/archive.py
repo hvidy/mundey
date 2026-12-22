@@ -26,8 +26,9 @@ from ._contract import atomic_publish, atomic_temp_path, make_atomic_tmp_path, r
 
 S3_TESS_PUBLIC_ROOT: str = "stpubdata/tess/public"
 DEFAULT_CHUNK_ROWS: int = 4096
-# One S3 request, and one move of the progress bar. Requests of 16 MiB downloaded more slowly.
-DOWNLOAD_STEP_BYTES: int = 64 * 1024 * 1024
+# A file is fetched as several pieces at once, because one connection to MAST can be very slow.
+DOWNLOAD_PIECE_BYTES: int = 2 * 1024 * 1024
+DOWNLOAD_PIECES_AT_ONCE: int = 8
 # Version of the algorithm that produced each ``-blf.fits`` cache. Readers reject any cache
 # stamped with a lower number (or none) and rebuild it, so bump the number whenever a change
 # alters the cached values:
@@ -223,8 +224,7 @@ def _open_anon_s3_filesystem(*, s3_fs: Any = None) -> Any:
             "Anonymous MAST S3 downloads require 'fsspec' and 's3fs'. "
             "Install them via `pip install 'mundey[hpc]'` or pre-stage files locally."
         ) from exc
-    # No read-ahead, so that each read is one request and the bar counts bytes that have arrived.
-    return fsspec.filesystem("s3", anon=True, default_cache_type="none")
+    return fsspec.filesystem("s3", anon=True)
 
 
 def _stderr_is_live() -> bool:
@@ -271,10 +271,23 @@ def _download_s3_to_path(
 
     try:
         with fs.open(s3_key, "rb") as src_fh, tmp_path.open("wb") as dst_fh:
-            with _download_progress(dst, getattr(src_fh, "size", None)) as bar:
-                while chunk := src_fh.read(DOWNLOAD_STEP_BYTES):
-                    dst_fh.write(chunk)
-                    bar.update(len(chunk))
+            size = getattr(src_fh, "size", None)
+            batch = DOWNLOAD_PIECE_BYTES * DOWNLOAD_PIECES_AT_ONCE
+            with _download_progress(dst, size) as bar:
+                if size is not None and hasattr(fs, "cat_ranges"):
+                    for first in range(0, size, batch):
+                        starts = list(range(first, min(first + batch, size), DOWNLOAD_PIECE_BYTES))
+                        ends = [min(start + DOWNLOAD_PIECE_BYTES, size) for start in starts]
+                        keys = [s3_key] * len(starts)
+                        pieces = fs.cat_ranges(keys, starts, ends, on_error="raise")
+                        dst_fh.writelines(pieces)
+                        bar.update(sum(map(len, pieces)))
+                else:  # no size or no ranged reads: one stream
+                    while chunk := src_fh.read(batch):
+                        dst_fh.write(chunk)
+                        bar.update(len(chunk))
+            if size is not None and dst_fh.tell() != size:
+                raise OSError(f"Download of {s3_key} gave {dst_fh.tell()} of {size} bytes.")
             dst_fh.flush()
             os.fsync(dst_fh.fileno())
         return atomic_publish(tmp_path, dst)

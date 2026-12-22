@@ -45,7 +45,7 @@ mundey.plot_diagnostics(calibrated, raw_tpf=raw)
 plt.show()
 ```
 
-The first run is slow. It downloads about 5 to 7 GB of calibration files from MAST, which can take over half an hour, and shows a progress bar for each file. This happens once for each sector, camera and CCD quarter (the columns are read out in four blocks); other stars there reuse the files, from `~/.cache/tess_bright`. To download them beforehand, run `mundey prefetch --tpf FILE` on your target pixel file. If the connection drops, run it again: finished files are kept.
+The first run is slow. It downloads about 5 to 7 GB of calibration files from MAST and shows a progress bar for each file. This can take well over half an hour, and sometimes hours, depending on the connection to MAST. This happens once for each sector, camera and CCD quarter (the columns are read out in four blocks); other stars there reuse the files, from `~/.cache/tess_bright`. To download them beforehand, run `mundey prefetch --tpf FILE` on your target pixel file. If the connection drops, run it again: finished files are kept.
 
 ## Check the result
 
