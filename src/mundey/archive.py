@@ -26,8 +26,8 @@ from ._contract import atomic_publish, atomic_temp_path, make_atomic_tmp_path, r
 
 S3_TESS_PUBLIC_ROOT: str = "stpubdata/tess/public"
 DEFAULT_CHUNK_ROWS: int = 4096
-# One S3 request, and one move of the progress bar.
-DOWNLOAD_STEP_BYTES: int = 16 * 1024 * 1024
+# One S3 request, and one move of the progress bar. Requests of 16 MiB downloaded more slowly.
+DOWNLOAD_STEP_BYTES: int = 64 * 1024 * 1024
 # Version of the algorithm that produced each ``-blf.fits`` cache. Readers reject any cache
 # stamped with a lower number (or none) and rebuild it, so bump the number whenever a change
 # alters the cached values:
