@@ -41,7 +41,7 @@ plt.show()
 
 This file is a short piece of the Sirius data: clone the repository and run the example inside [`notebooks/`](notebooks/). Then use your own file.
 
-The first run on a star is slow: it downloads calibration files for that sector and CCD (about 5 GB here). Later runs reuse them, from `~/.cache/tess_bright`.
+The first run on a star is slow: it downloads calibration files for that sector and CCD (about 5 GB here), so allow half an hour or more. If the connection drops, run it again: files that finished downloading are kept. Later runs reuse them, from `~/.cache/tess_bright`.
 
 ## Check the result
 
