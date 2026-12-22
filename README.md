@@ -92,7 +92,7 @@ The image below shows the Sirius target pixel file after correction with `mundey
 `mundey` installs a `mundey` CLI with two subcommands:
 
 ```bash
-# Stage 1 (trevor node or --tmp=25G Slurm array on trevor): stream 4,096-row chunks from MAST S3
+# Stage 1 (trevor node or --tmp=15G Slurm array on trevor): stream 4,096-row chunks from MAST S3
 mundey prefetch --sector 6 --camera 2 --ccd 3 --outputs B --cadence 2min --strict-hpc
 
 # Or infer (sector, camera, ccd, outputs, cadence) from TPF(s) and pre-build -alt- caches:
