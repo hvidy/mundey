@@ -2,12 +2,22 @@
 
 All notable changes to `mundey` are documented in this file.
 
-## [Unreleased]
+## [2.1.0] - 2026-12-22
+
+### Added
+- **20-second collateral stored as a `PIXELLIST` (`src/mundey/archive.py`)**: `-a_fast-col.fits` tables that hold only the telemetered pixels, with their positions in a `PIXELLIST` extension, can now be read, on all four CCD outputs.
+
+### Changed
+- **1D black with missing rows or columns (`src/mundey/calibration.py`)**: a cadence now needs 8 finite science rows rather than 64 to get a 1D-black fit, gaps in the rows are filled by interpolation, short overscan smear sections are handled, and 20-second data with only a few virtual columns use a wider column range. Fitting cadences that share missing rows is also much faster.
+- **`hpc/mundey_prefetch.sbatch`** now requests `--tmp=15G` rather than `25G`, which Swinburne's `trevor` nodes could not provide.
 
 ### Fixed
+- **Off-target smear anchors (`src/mundey/calibration.py`)**: only columns with finite data are used, so compact 20-second files no longer pass all-`NaN` anchors.
 - **Python 3.11 hang on 2- and 3-core machines (`_xla_workaround.py`)**: JAX 0.10.x, the newest JAX that installs on Python 3.11 (JAX 0.11 needs 3.12), can deadlock in its XLA CPU runtime when the intra-op thread pool has 2 or 3 threads: the process waits forever in `jax.device_get`. On JAX older than 0.11, importing `mundey` now adds `--xla_cpu_enable_concurrency_optimized_scheduler=false` to `XLA_FLAGS` (other flags are kept; a value you already set for this flag, either way, is never overridden). The flag is read when JAX starts its CPU backend, so it only helps if no JAX computation has run in the process before `mundey` is imported; if you start JAX yourself first, set it in the environment. JAX 0.11 and newer are left alone.
 
 ## [2.0.2] - 2026-12-17
+
+Version 2.0.2 was never tagged; its changes are first released in 2.1.0.
 
 ### Added
 - **Configurable CCD strap-column flag buffer `strap_buffer_px` (`src/mundey/calibration.py`, `src/mundey/archive.py`, `src/mundey/cli.py`)**: expose the previously hard-coded `±2`-column buffer around TESS CCID-80 metal-strap columns as `CalibrationConfig.strap_buffer_px`, `recalibrate_tpf(..., strap_buffer_px=...)`, `desmear_calibrated_cutout(..., strap_buffer_px=...)`, and `mundey calibrate --strap-buffer-px N` (integer in `0..8`, default `2`, keeping default behaviour and outputs unchanged). The chosen width is recorded as `STRAPBUF` in `HDU[0]` of calibrated outputs and in alternate-smear `-alt-*-blf.fits` cache headers alongside `SMEARSEL`; alternate caches are rejected when `STRAPBUF` differs (missing cards on pre-existing caches default to `2`, so no cache-version constant is bumped, and standard-mode caches are unaffected).

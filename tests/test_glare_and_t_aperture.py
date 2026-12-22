@@ -1337,16 +1337,16 @@ def test_multichunk_cold_alternate_glare_chunk_keeps_bridged_col_resolved(
             assert np.all(np.isnan(serr[8:]))
 
 
-def test_v202_contract_write_lightcurve_fits_preserves_smearmod_and_version(
+def test_v210_contract_write_lightcurve_fits_preserves_smearmod_and_version(
     tmp_path: Path,
 ) -> None:
-    """v2.0.2 version metadata and write_lightcurve_fits SMEARMOD round-trip hold."""
+    """v2.1.0 version metadata and write_lightcurve_fits SMEARMOD round-trip hold."""
     from astropy import units as u
     from astropy.time import Time
 
     from mundey._contract import write_lightcurve_fits
 
-    assert mundey.__version__ == "2.0.2"
+    assert mundey.__version__ == "2.1.0"
 
     t_btjd = Time(np.linspace(1816.0, 1817.0, 8), format="btjd", scale="tdb")
     lc = lk.TessLightCurve(
