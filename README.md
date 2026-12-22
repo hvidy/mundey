@@ -47,7 +47,7 @@ The bundled calibration files are trimmed: 8 of the 100 cadences have none, so e
 
 For your own star, leave out `ddir="."` and `offline=True`, and `mundey` downloads what it needs. Get `raw` with `lk.search_targetpixelfile("your star", author="SPOC", exptime=120).download()`.
 
-The first such run is slow. It downloads about 5 to 7 GB of calibration files from MAST and shows a progress bar for each file. This can take well over half an hour, and sometimes hours, depending on the connection to MAST. This happens once for each sector, camera and CCD quarter (the columns are read out in four blocks); other stars there reuse the files, from `~/.cache/tess_bright`. To download them beforehand, run `mundey prefetch --tpf FILE` on your target pixel file. If the connection drops, run it again: finished files are kept.
+The first such run is slow. It downloads about 5 to 7 GB of calibration files from MAST and shows a progress bar for each file. This can take well over half an hour, and sometimes hours, depending on the connection to MAST. This happens once for each sector, camera and CCD quarter (the columns are read out in four blocks); other stars there reuse the files, from `~/.cache/tess_bright`. To download them beforehand, run `mundey prefetch --tpf FILE` on your target pixel file. `mundey` waits out a short loss of connection by itself, for about 10 minutes. If it still fails, run it again: finished files are kept.
 
 ## Check the result
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,9 @@ DEFAULT_CHUNK_ROWS: int = 4096
 # A file is fetched as several pieces at once, because one connection to MAST can be very slow.
 DOWNLOAD_PIECE_BYTES: int = 2 * 1024 * 1024
 DOWNLOAD_PIECES_AT_ONCE: int = 8
+# A lost connection is waited out: the same pieces are tried again, for about 10 minutes.
+DOWNLOAD_TRIES: int = 20
+DOWNLOAD_WAIT_SECONDS: int = 30
 # Version of the algorithm that produced each ``-blf.fits`` cache. Readers reject any cache
 # stamped with a lower number (or none) and rebuild it, so bump the number whenever a change
 # alters the cached values:
@@ -254,6 +258,35 @@ def _download_progress(dst: Path, total: int | None) -> Any:
     )
 
 
+def _connection_errors() -> tuple[type[BaseException], ...]:
+    """What a lost or stalled connection raises. A missing file or refused access is not here."""
+    import aiohttp
+    from botocore import exceptions as botocore_errors
+
+    return (
+        ConnectionError,
+        TimeoutError,
+        aiohttp.ClientConnectionError,
+        aiohttp.ClientPayloadError,
+        botocore_errors.ConnectionError,
+        botocore_errors.HTTPClientError,
+        botocore_errors.IncompleteReadError,
+    )
+
+
+def _read_ranges(fs: Any, s3_key: str, starts: list[int], ends: list[int]) -> list[bytes]:
+    """One batch of ranged reads, trying again after a lost connection."""
+    keys = [s3_key] * len(starts)
+    for _ in range(DOWNLOAD_TRIES - 1):
+        try:
+            return fs.cat_ranges(keys, starts, ends, on_error="raise")
+        except _connection_errors():
+            wait = f"trying again in {DOWNLOAD_WAIT_SECONDS} s"
+            tqdm.write(f"Connection to MAST lost; {wait}", file=sys.stderr)
+            time.sleep(DOWNLOAD_WAIT_SECONDS)
+    return fs.cat_ranges(keys, starts, ends, on_error="raise")  # last try: its error stands
+
+
 def _download_s3_to_path(
     fs: Any,
     s3_key: str,
@@ -278,8 +311,7 @@ def _download_s3_to_path(
                     for first in range(0, size, batch):
                         starts = list(range(first, min(first + batch, size), DOWNLOAD_PIECE_BYTES))
                         ends = [min(start + DOWNLOAD_PIECE_BYTES, size) for start in starts]
-                        keys = [s3_key] * len(starts)
-                        pieces = fs.cat_ranges(keys, starts, ends, on_error="raise")
+                        pieces = _read_ranges(fs, s3_key, starts, ends)
                         dst_fh.writelines(pieces)
                         bar.update(sum(map(len, pieces)))
                 else:  # no size or no ranged reads: one stream

@@ -5,10 +5,12 @@ from __future__ import annotations
 import io
 from pathlib import Path
 
+import aiohttp
 import lightkurve as lk
 import numpy as np
 import pytest
 from astropy.io import fits
+from botocore import exceptions as botocore_errors
 
 from mundey import recalibrate_tpf
 from mundey.archive import (
@@ -653,4 +655,92 @@ def test_download_that_comes_up_short_leaves_no_file(tmp_path):
 
     with pytest.raises(OSError, match="99 of 100 bytes"):
         _download_s3_to_path(fake_s3, "bucket/file.fits", tmp_path / "file.fits")
+    assert list(tmp_path.iterdir()) == []
+
+
+class _FailingS3FileSystem(_SizedFakeS3FileSystem):
+    """Ranged reads raise the listed errors in turn; ``None`` in the list is a success."""
+
+    def __init__(self, outcomes):
+        super().__init__({"bucket/file.fits": bytes(range(65))})
+        self.outcomes = list(outcomes)
+        self.calls = 0
+
+    def cat_ranges(self, keys, starts, ends, on_error="return"):
+        self.calls += 1
+        outcome = self.outcomes.pop(0) if self.outcomes else None
+        if outcome is not None:
+            raise outcome
+        return super().cat_ranges(keys, starts, ends, on_error)
+
+
+@pytest.fixture
+def waits(monkeypatch):
+    """Three batches of 30 bytes, three tries each, and waits that are recorded, not slept."""
+    monkeypatch.setattr("mundey.archive.DOWNLOAD_PIECE_BYTES", 10)
+    monkeypatch.setattr("mundey.archive.DOWNLOAD_PIECES_AT_ONCE", 3)
+    monkeypatch.setattr("mundey.archive.DOWNLOAD_TRIES", 3)
+    slept: list[float] = []
+    monkeypatch.setattr("mundey.archive.time.sleep", slept.append)
+    return slept
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        botocore_errors.EndpointConnectionError(endpoint_url="https://s3"),
+        botocore_errors.ReadTimeoutError(endpoint_url="https://s3"),
+        botocore_errors.ConnectionClosedError(endpoint_url="https://s3"),
+        botocore_errors.ResponseStreamingError(error="cut off"),
+        aiohttp.ClientPayloadError("incomplete"),
+        ConnectionResetError(),
+        TimeoutError(),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+def test_lost_connection_is_waited_out_batch_by_batch(tmp_path, capsys, waits, error):
+    """Two failures in each of two batches, with three tries per batch, give the whole file."""
+    fake_s3 = _FailingS3FileSystem([error, error, None, error, error])
+
+    path = _download_s3_to_path(fake_s3, "bucket/file.fits", tmp_path / "file.fits")
+
+    assert path.read_bytes() == bytes(range(65))
+    assert [batch[0][0] for batch in fake_s3.batches] == [0, 30, 60]
+    assert waits == [30, 30, 30, 30]
+    assert capsys.readouterr().err.count("Connection to MAST lost; trying again in 30 s") == 4
+
+
+def test_connection_that_stays_lost_raises_and_leaves_nothing(tmp_path, waits):
+    error = botocore_errors.EndpointConnectionError(endpoint_url="https://s3")
+    fake_s3 = _FailingS3FileSystem([None, error, error, error])
+
+    with pytest.raises(botocore_errors.EndpointConnectionError):
+        _download_s3_to_path(fake_s3, "bucket/file.fits", tmp_path / "file.fits")
+
+    assert fake_s3.calls == 4 and waits == [30, 30]
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError("gone"), PermissionError("denied")])
+def test_missing_or_refused_file_fails_at_once(tmp_path, waits, error):
+    fake_s3 = _FailingS3FileSystem([error])
+
+    with pytest.raises(type(error)):
+        _download_s3_to_path(fake_s3, "bucket/file.fits", tmp_path / "file.fits")
+
+    assert fake_s3.calls == 1 and waits == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_ctrl_c_during_the_wait_stops_the_download(tmp_path, monkeypatch, waits):
+    def interrupted(seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("mundey.archive.time.sleep", interrupted)
+    fake_s3 = _FailingS3FileSystem([ConnectionResetError()])
+
+    with pytest.raises(KeyboardInterrupt):
+        _download_s3_to_path(fake_s3, "bucket/file.fits", tmp_path / "file.fits")
+
+    assert fake_s3.calls == 1
     assert list(tmp_path.iterdir()) == []
