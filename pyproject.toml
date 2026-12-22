@@ -71,6 +71,7 @@ include = [
     "/src/mundey",
     "/src/mundey/data/*.xml",
     "/hpc",
+    "/docs",
     "/tests",
     "/README.md",
     "/CHANGELOG.md",

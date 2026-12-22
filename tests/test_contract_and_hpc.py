@@ -478,9 +478,9 @@ def test_hpc_sbatch_redirects_apptainer_cache_and_tmp_off_home() -> None:
     if bash_bin is not None:
         subprocess.run([bash_bin, "-n", str(sbatch_path)], check=True)
 
-    readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
-    assert "trevor" in readme_text
-    assert "/aphid/scratch-3month/$USER/logs" in readme_text
+    hpc_doc_text = (repo_root / "docs" / "hpc.md").read_text(encoding="utf-8")
+    assert "trevor" in hpc_doc_text
+    assert "/aphid/scratch-3month/$USER/logs" in hpc_doc_text
 
     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     assert "zarr" not in pyproject_text
