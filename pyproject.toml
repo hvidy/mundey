@@ -31,6 +31,7 @@ dependencies = [
     "astropy>=6.0",
     "lightkurve>=2.4",
     "jax>=0.4.30",
+    "tqdm>=4.60",
 ]
 
 [project.optional-dependencies]
@@ -71,6 +72,7 @@ include = [
     "/src/mundey",
     "/src/mundey/data/*.xml",
     "/hpc",
+    "/docs",
     "/tests",
     "/README.md",
     "/CHANGELOG.md",

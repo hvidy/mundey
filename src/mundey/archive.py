@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import contextlib
 import os
-import shutil
+import sys
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,11 +21,18 @@ from typing import Any, Literal
 
 import numpy as np
 from astropy.io import fits
+from tqdm.auto import tqdm
 
 from ._contract import atomic_publish, atomic_temp_path, make_atomic_tmp_path, resolve_cache_dir
 
 S3_TESS_PUBLIC_ROOT: str = "stpubdata/tess/public"
 DEFAULT_CHUNK_ROWS: int = 4096
+# A file is fetched as several pieces at once, because one connection to MAST can be very slow.
+DOWNLOAD_PIECE_BYTES: int = 2 * 1024 * 1024
+DOWNLOAD_PIECES_AT_ONCE: int = 8
+# A lost connection is waited out: the same pieces are tried again, for about 10 minutes.
+DOWNLOAD_TRIES: int = 20
+DOWNLOAD_WAIT_SECONDS: int = 30
 # Version of the algorithm that produced each ``-blf.fits`` cache. Readers reject any cache
 # stamped with a lower number (or none) and rebuild it, so bump the number whenever a change
 # alters the cached values:
@@ -223,6 +231,62 @@ def _open_anon_s3_filesystem(*, s3_fs: Any = None) -> Any:
     return fsspec.filesystem("s3", anon=True)
 
 
+def _stderr_is_live() -> bool:
+    """True in a terminal or a notebook, where a progress bar can redraw itself."""
+    if sys.stderr is not None and sys.stderr.isatty():
+        return True
+    ipython = sys.modules.get("IPython")
+    shell = ipython.get_ipython() if ipython is not None else None
+    return shell is not None and "IPKernelApp" in shell.config
+
+
+def _download_progress(dst: Path, total: int | None) -> Any:
+    """Progress bar for one download; in a log file, one line with its name and size instead."""
+    live = _stderr_is_live()
+    if not live:
+        size = "size unknown" if total is None else tqdm.format_sizeof(total, "B", 1000)
+        print(f"Downloading {dst.name} ({size}) to {dst.parent}", file=sys.stderr, flush=True)
+    return tqdm(
+        total=total,
+        # Without the leading timestamp, so that the time left still fits in 80 columns.
+        desc=dst.name.split("-", 1)[-1],
+        unit="B",
+        unit_scale=True,
+        unit_divisor=1000,
+        dynamic_ncols=True,
+        disable=not live,
+    )
+
+
+def _connection_errors() -> tuple[type[BaseException], ...]:
+    """What a lost or stalled connection raises. A missing file or refused access is not here."""
+    import aiohttp
+    from botocore import exceptions as botocore_errors
+
+    return (
+        ConnectionError,
+        TimeoutError,
+        aiohttp.ClientConnectionError,
+        aiohttp.ClientPayloadError,
+        botocore_errors.ConnectionError,
+        botocore_errors.HTTPClientError,
+        botocore_errors.IncompleteReadError,
+    )
+
+
+def _read_ranges(fs: Any, s3_key: str, starts: list[int], ends: list[int]) -> list[bytes]:
+    """One batch of ranged reads, trying again after a lost connection."""
+    keys = [s3_key] * len(starts)
+    for _ in range(DOWNLOAD_TRIES - 1):
+        try:
+            return fs.cat_ranges(keys, starts, ends, on_error="raise")
+        except _connection_errors():
+            wait = f"trying again in {DOWNLOAD_WAIT_SECONDS} s"
+            tqdm.write(f"Connection to MAST lost; {wait}", file=sys.stderr)
+            time.sleep(DOWNLOAD_WAIT_SECONDS)
+    return fs.cat_ranges(keys, starts, ends, on_error="raise")  # last try: its error stands
+
+
 def _download_s3_to_path(
     fs: Any,
     s3_key: str,
@@ -240,7 +304,22 @@ def _download_s3_to_path(
 
     try:
         with fs.open(s3_key, "rb") as src_fh, tmp_path.open("wb") as dst_fh:
-            shutil.copyfileobj(src_fh, dst_fh, length=4 * 1024 * 1024)
+            size = getattr(src_fh, "size", None)
+            batch = DOWNLOAD_PIECE_BYTES * DOWNLOAD_PIECES_AT_ONCE
+            with _download_progress(dst, size) as bar:
+                if size is not None and hasattr(fs, "cat_ranges"):
+                    for first in range(0, size, batch):
+                        starts = list(range(first, min(first + batch, size), DOWNLOAD_PIECE_BYTES))
+                        ends = [min(start + DOWNLOAD_PIECE_BYTES, size) for start in starts]
+                        pieces = _read_ranges(fs, s3_key, starts, ends)
+                        dst_fh.writelines(pieces)
+                        bar.update(sum(map(len, pieces)))
+                else:  # no size or no ranged reads: one stream
+                    while chunk := src_fh.read(batch):
+                        dst_fh.write(chunk)
+                        bar.update(len(chunk))
+            if size is not None and dst_fh.tell() != size:
+                raise OSError(f"Download of {s3_key} gave {dst_fh.tell()} of {size} bytes.")
             dst_fh.flush()
             os.fsync(dst_fh.fileno())
         return atomic_publish(tmp_path, dst)
