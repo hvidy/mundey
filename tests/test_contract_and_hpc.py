@@ -338,12 +338,12 @@ def test_recalibrate_ddir_on_fred_routes_to_xdg_and_scratch_env_caches(
     assert len(list((scratch_dir / ".cache" / "tess_bright" / "s0020").glob("*-blf.fits"))) == 2
 
 
-def test_version_2_0_1_and_read_smear_err_export_symmetry(
+def test_version_and_read_smear_err_export_symmetry(
     synthetic_1output_bundle,
     tmp_path: Path,
 ) -> None:
-    """mundey v2.0.2 must export read_smear_err with FITS-path and quality_mask=None symmetry."""
-    assert mundey.__version__ == "2.0.2"
+    """mundey v2.1.0 must export read_smear_err with FITS-path and quality_mask=None symmetry."""
+    assert mundey.__version__ == "2.1.0"
     assert "read_smear_err" in mundey.__all__
     assert read_smear_err is read_smear_err_column
 
