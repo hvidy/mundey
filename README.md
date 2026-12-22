@@ -32,16 +32,16 @@ import matplotlib.pyplot as plt
 import mundey
 
 raw = lk.read("tess2018349182459-s0006-0000000322899250-0126-s_tp.fits")
-calibrated = mundey.recalibrate_tpf(raw, verbose=True)  # prints each download
+calibrated = mundey.recalibrate_tpf(raw)
 calibrated.to_fits("sirius_calibrated_tp.fits", overwrite=True)
 
 mundey.plot_diagnostics(calibrated, raw_tpf=raw)
 plt.show()
 ```
 
-This file is a short piece of the Sirius data: clone the repository and run the example inside [`notebooks/`](notebooks/). Then use your own file.
+This file is a short piece of the Sirius data. It comes with a clone of the repository, not with the installed package: run the example inside [`notebooks/`](notebooks/), then use your own file.
 
-The first run on a star is slow: it downloads calibration files for that sector and CCD (about 5 GB here), so allow half an hour or more. If the connection drops, run it again: files that finished downloading are kept. Later runs reuse them, from `~/.cache/tess_bright`.
+The first run is slow. It downloads about 5 to 7 GB of calibration files from MAST, which can take over half an hour, and shows a progress bar for each file. This happens once for each sector, camera and CCD quarter (the columns are read out in four blocks); other stars there reuse the files, from `~/.cache/tess_bright`. To download them beforehand, run `mundey prefetch --tpf FILE` on your target pixel file. If the connection drops, run it again: finished files are kept.
 
 ## Check the result
 
@@ -64,7 +64,9 @@ Some scattered light is always present; `tessbkgd` subtracts it with the sky. `m
 
 ## Memory and time
 
-Peak memory is about five times the size of the target pixel file (`ls -lh` shows it): 16 GB for a 3.2 GB file, 33 GB for a 6.3 GB file. On a 16 GB laptop, stay below about 2 GB; use a bigger computer for more. Do not cut a file into pieces: the flags and smear use all cadences together, so the numbers change.
+Allow up to about six times the size of the target pixel file (`ls -lh` shows it): calibrating full sectors peaked at 18 GB for a 3.2 GB file and 26 GB for a 7.3 GB file. On a 16 GB laptop, run whole files only up to about 2 GB.
+
+A short piece of the file is a good first try: `mundey.recalibrate_tpf(raw[:2000])` needs much less memory. Its numbers are not exactly those of a full run, so do your science on the whole file.
 
 ## Options
 

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import os
-import shutil
+import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,11 +20,14 @@ from typing import Any, Literal
 
 import numpy as np
 from astropy.io import fits
+from tqdm.auto import tqdm
 
 from ._contract import atomic_publish, atomic_temp_path, make_atomic_tmp_path, resolve_cache_dir
 
 S3_TESS_PUBLIC_ROOT: str = "stpubdata/tess/public"
 DEFAULT_CHUNK_ROWS: int = 4096
+# One S3 request, and one move of the progress bar.
+DOWNLOAD_STEP_BYTES: int = 16 * 1024 * 1024
 # Version of the algorithm that produced each ``-blf.fits`` cache. Readers reject any cache
 # stamped with a lower number (or none) and rebuild it, so bump the number whenever a change
 # alters the cached values:
@@ -220,7 +223,35 @@ def _open_anon_s3_filesystem(*, s3_fs: Any = None) -> Any:
             "Anonymous MAST S3 downloads require 'fsspec' and 's3fs'. "
             "Install them via `pip install 'mundey[hpc]'` or pre-stage files locally."
         ) from exc
-    return fsspec.filesystem("s3", anon=True)
+    # No read-ahead, so that each read is one request and the bar counts bytes that have arrived.
+    return fsspec.filesystem("s3", anon=True, default_cache_type="none")
+
+
+def _stderr_is_live() -> bool:
+    """True in a terminal or a notebook, where a progress bar can redraw itself."""
+    if sys.stderr is not None and sys.stderr.isatty():
+        return True
+    ipython = sys.modules.get("IPython")
+    shell = ipython.get_ipython() if ipython is not None else None
+    return shell is not None and "IPKernelApp" in shell.config
+
+
+def _download_progress(dst: Path, total: int | None) -> Any:
+    """Progress bar for one download; in a log file, one line with its name and size instead."""
+    live = _stderr_is_live()
+    if not live:
+        size = "size unknown" if total is None else tqdm.format_sizeof(total, "B", 1000)
+        print(f"Downloading {dst.name} ({size}) to {dst.parent}", file=sys.stderr, flush=True)
+    return tqdm(
+        total=total,
+        # Without the leading timestamp, so that the time left still fits in 80 columns.
+        desc=dst.name.split("-", 1)[-1],
+        unit="B",
+        unit_scale=True,
+        unit_divisor=1000,
+        dynamic_ncols=True,
+        disable=not live,
+    )
 
 
 def _download_s3_to_path(
@@ -240,7 +271,10 @@ def _download_s3_to_path(
 
     try:
         with fs.open(s3_key, "rb") as src_fh, tmp_path.open("wb") as dst_fh:
-            shutil.copyfileobj(src_fh, dst_fh, length=4 * 1024 * 1024)
+            with _download_progress(dst, getattr(src_fh, "size", None)) as bar:
+                while chunk := src_fh.read(DOWNLOAD_STEP_BYTES):
+                    dst_fh.write(chunk)
+                    bar.update(len(chunk))
             dst_fh.flush()
             os.fsync(dst_fh.fileno())
         return atomic_publish(tmp_path, dst)

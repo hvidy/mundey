@@ -588,3 +588,35 @@ def test_cli_prefetch_honours_1crv5p_build_alt_and_readonly_cache_mund_p2(
     )
     assert cal_pos_offline.hdu[0].header["CADMATCH"] == "positional"
     assert np.all(np.isfinite(cal_pos_offline.flux.value))
+
+
+class _SizedFakeS3FileSystem(FakeS3FileSystem):
+    """Fake whose file objects report their size, as ``s3fs`` files do."""
+
+    def open(self, key: str, mode: str = "rb") -> io.BytesIO:
+        handle = super().open(key, mode)
+        handle.size = len(self._files[key])
+        return handle
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_download_reports_each_new_file(tmp_path, capsys, monkeypatch, live):
+    """A download shows a bar in a terminal and one line in a log; a cached file shows nothing."""
+    monkeypatch.setattr("mundey.archive._stderr_is_live", lambda: live)
+    name = "tess2018349182500-s0006-smrow-2-3-b-0126-s_col.fits"
+    monkeypatch.setattr("mundey.archive.DOWNLOAD_STEP_BYTES", 2_000_000)  # three reads
+    payload = b"x" * 5_000_000
+    fake_s3 = _SizedFakeS3FileSystem(
+        {f"{S3_TESS_PUBLIC_ROOT}/ffi/s0006/2018/349/2-3/{name}": payload}
+    )
+    spec = CollateralSpec(sector=6, camera=2, ccd=3, output="B")
+
+    path = resolve_collateral_file(spec, kind="smrow", cache_dir=tmp_path, s3_fs=fake_s3)
+    err = capsys.readouterr().err
+    assert path.read_bytes() == payload
+    assert "s0006-smrow" in err and "5.00M" in err
+    assert ("100%" in err) == live
+    assert (f"Downloading {name}" in err) != live
+
+    resolve_collateral_file(spec, kind="smrow", cache_dir=tmp_path, s3_fs=fake_s3)
+    assert capsys.readouterr().err == ""
