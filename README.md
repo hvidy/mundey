@@ -10,6 +10,10 @@ A very bright star saturates the TESS camera and spills charge along whole colum
 
 Sirius in Sector 6 as delivered (11 columns by 1287 rows, squashed to fit). In the white pixels far too much smear has been subtracted, leaving negative flux.
 
+![Sirius after mundey](images/Sirius-after.png)
+
+The same data after `mundey`: the white areas show faint sky again, and the saturated trails are yellow.
+
 The steps are **`mundey`** (calibrate) → [`tessbkgd`](https://github.com/hvidy/tessbkgd) (subtract the sky) → [`halophot`](https://github.com/hvidy/halophot) (light curve) → [`sippy`](https://github.com/benjaminpope/sippy) (power spectrum; a private repository, so ask for access).
 
 ## Install
@@ -24,7 +28,9 @@ You need `[hpc]` on a laptop too, to download calibration files from MAST. Plain
 
 ## Calibrate a star
 
-Use a 2-minute or 20-second target pixel file from MAST, which still holds the raw counts. `lightkurve` can fetch one: `lk.search_targetpixelfile("your star", author="SPOC", exptime=120).download()`.
+Use a 2-minute or 20-second target pixel file from MAST, which still holds the raw counts. The example below reads a short piece of the Sirius data. It comes with a clone of the repository, not with the installed package, so run the example inside [`notebooks/`](notebooks/). For your own star, `raw` is what `lightkurve` returns:
+
+`raw = lk.search_targetpixelfile("your star", author="SPOC", exptime=120).download()`
 
 ```python
 import lightkurve as lk
@@ -39,8 +45,6 @@ mundey.plot_diagnostics(calibrated, raw_tpf=raw)
 plt.show()
 ```
 
-This file is a short piece of the Sirius data. It comes with a clone of the repository, not with the installed package: run the example inside [`notebooks/`](notebooks/), then use your own file.
-
 The first run is slow. It downloads about 5 to 7 GB of calibration files from MAST, which can take over half an hour, and shows a progress bar for each file. This happens once for each sector, camera and CCD quarter (the columns are read out in four blocks); other stars there reuse the files, from `~/.cache/tess_bright`. To download them beforehand, run `mundey prefetch --tpf FILE` on your target pixel file. If the connection drops, run it again: finished files are kept.
 
 ## Check the result
@@ -50,10 +54,6 @@ The figure has three panels:
 - **Left**, the file as you got it. Dark stripes below the star are over-subtracted columns.
 - **Middle**, after `mundey`. The stripes should be gone. Red outlines are saturated pixels. Orange dashed lines are columns whose smear could not be repaired well. Cyan dotted lines are columns with metal straps behind them, which pick up more scattered light. `CADMISS` counts cadences with no calibration data: expect 0.
 - **Right**, the level at the bottom of each column, mostly sky. It should be above zero and similar from column to column.
-
-![Sirius after mundey](images/Sirius-after.png)
-
-After `mundey`, the white areas show faint sky again, and the saturated trails are yellow.
 
 Warnings:
 

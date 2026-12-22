@@ -61,7 +61,7 @@ The `SMEAR_COLS` extension records, for each column, which source was used, the 
 
 The `PIXEL_QUALITY` extension holds one set of flags for each pixel: `STRAP_COL`, `SAT_BLEED`, `SMEAR_UNRESOLVED`, `SOURCE_MASK` and `BKG_USED`. `mundey.read_pixel_quality` and `mundey.read_smear_err` read them back.
 
-A pixel that saturates in three or more good cadences, or is part of the saturated core of a column, is flagged `SAT_BLEED` on every cadence and keeps its values, as do its neighbours above and below. Rarer events, such as cosmic rays, are blanked in those cadences only.
+A pixel that saturates in three or more good cadences, or is part of the saturated core of a column, is flagged `SAT_BLEED` on every cadence and keeps its values, as do its neighbours above and below and the next pixel in the readout direction. Rarer events, such as cosmic rays, are blanked in those cadences only.
 
 Stamps with gaps or T-shaped apertures are bridged without `NaN` spreading into neighbouring pixels.
 
@@ -93,15 +93,16 @@ clean_cutout = mundey.desmear_calibrated_cutout(cutout)
 
 `mundey` reads three models for each camera and CCD (2D black, flat and linearity) and two collateral files for each sector, CCD output and cadence (`smrow` and `tvcol`). Anything it does not find locally is downloaded from the public MAST bucket on Amazon S3, which needs the `hpc` extra (`fsspec` and `s3fs`). It then builds `-blf.fits` caches from them.
 
-Files are kept in the first of these that is set:
+Existing files are looked for in `ddir` first (if given), then in the cache. New files go to the cache, which is the first of these that is set:
 
 1. `cache_dir=`
-2. `ddir=`, if given (also searched for existing files)
-3. `$MUNDEY_CACHE_DIR`
-4. `$TESS_BRIGHT_CACHE_DIR`
-5. `$SCRATCH/.cache/tess_bright`
-6. `$XDG_CACHE_HOME/tess_bright`
-7. `~/.cache/tess_bright`
+2. `$MUNDEY_CACHE_DIR`
+3. `$TESS_BRIGHT_CACHE_DIR`
+4. `$SCRATCH/.cache/tess_bright`
+5. `$XDG_CACHE_HOME/tess_bright`
+6. `~/.cache/tess_bright`
+
+One exception: if you give `recalibrate_tpf` a `ddir` but no `cache_dir`, new files are written into `ddir`. On OzSTAR, a `ddir` under `/fred` is passed over in favour of `$SCRATCH`. `mundey prefetch` never writes into `ddir`.
 
 Each cache records the version of the method that built it, and an out-of-date cache is built again.
 

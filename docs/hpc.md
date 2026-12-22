@@ -10,13 +10,14 @@ You need this page if your computer has no internet connection while it calibrat
 # Stage 1 (with internet): stream the collateral files from MAST in chunks of 4,096 rows
 mundey prefetch --sector 6 --camera 2 --ccd 3 --outputs B --cadence 2min --strict-hpc
 
-# Or work out the sector, camera, CCD, outputs and cadence from your files,
-# and build the -alt- smear caches too
-mundey prefetch --tpf tess...-s_tp.fits --build-alt --strict-hpc
+# Or work out the sector, camera, CCD, outputs and cadence from your files
+mundey prefetch --tpf tess...-s_tp.fits --strict-hpc
 
 # Stage 2 (without internet): calibrate
 mundey calibrate tess...-s_tp.fits -o recalibrated_tp.fits --offline --strict-hpc --overwrite
 ```
+
+With `--strict-hpc`, a cache under `/fred` (which limits the number of files) is an error instead of a warning.
 
 ## Swinburne Ngarrgu Tindebeek (NT) and OzSTAR
 
