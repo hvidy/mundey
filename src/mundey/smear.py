@@ -28,6 +28,10 @@ SMEAR_SRC_ALTERNATE: int = 1  # replaced by the science-frame estimate
 SMEAR_SRC_UNRESOLVED: int = 2  # estimate failed; fallback value used and flagged
 SMEAR_SRC_NONE: int = -1  # column has no finite science data
 _HUBER_ROW_BUCKETS: tuple[int, ...] = (64, 256, 2048)
+# Fewest cadences from which a fixed row pattern is measured. A median over few cadences also
+# removes real scatter: errors come out 6% too small with 10 cadences, 30% with 2, and with 1 the
+# scatter is lost altogether.
+_MIN_PATTERN_CADENCES: int = 10
 
 # Exact variance of the sample median of n i.i.d. N(0, 1) variates for 1 <= n <= 20.
 # See https://en.wikipedia.org/wiki/Median#Sampling_distribution
@@ -184,7 +188,11 @@ def _solve_huber_smear_location(
     sigma_pix: Any,
     clean_row_mask: Any,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Run shape-bucketed ``@in_float64`` MAD-scaled Huber smear solver."""
+    """Run shape-bucketed ``@in_float64`` MAD-scaled Huber smear solver.
+
+    Returns the smear and its error, each ``(n_t, n_bleed)``. The error covers only scatter that
+    changes from cadence to cadence, not a row pattern that is the same in all of them.
+    """
     res_np = np.asarray(residuals, dtype=np.float64)
     w_np = np.asarray(inv_wing_weights, dtype=np.float64)
     sig_np = np.asarray(sigma_pix, dtype=np.float64)
@@ -206,6 +214,17 @@ def _solve_huber_smear_location(
     h_bucket = _select_bucket(ny, _HUBER_ROW_BUCKETS)
     m_step = 64 if m_tot <= 64 else 1024
 
+    # The fixed row pattern of each column: the median over time of what is left in each row
+    # after taking out the typical value of its cadence. Zero where too few cadences show it.
+    pattern = np.zeros((n_bleed, ny), dtype=np.float64)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # cadences with no finite row
+        for b in range(n_bleed):
+            seen = np.where(mask_np[:, b], res_np[:, :, b], np.nan)  # (n_t, ny)
+            seen -= np.nanmedian(seen, axis=1, keepdims=True)
+            enough = np.sum(np.isfinite(seen), axis=0) >= _MIN_PATTERN_CADENCES
+            pattern[b, enough] = np.nanmedian(seen[:, enough], axis=0)
+
     loc_1d = np.empty(m_tot, dtype=np.float64)
     err_1d = np.empty(m_tot, dtype=np.float64)
     res_buf = np.zeros((m_step, h_bucket), dtype=np.float64)
@@ -222,7 +241,10 @@ def _solve_huber_smear_location(
         mask_buf[:k, :ny] = mask_2d[m0:m1]
         if k < m_step:
             mask_buf[k:, :] = False
-        lc, ec = _solve_huber_static_chunk(res_buf, w_buf, sig_buf, mask_buf)
+        lc, _ = _solve_huber_static_chunk(res_buf, w_buf, sig_buf, mask_buf)
+        # Solve again without the pattern, for the error only.
+        res_buf[:k, :ny] -= pattern[np.arange(m0, m1) % n_bleed]
+        _, ec = _solve_huber_static_chunk(res_buf, w_buf, sig_buf, mask_buf)
         loc_1d[m0:m1] = lc[:k]
         err_1d[m0:m1] = ec[:k]
 

@@ -229,6 +229,28 @@ def test_huber_weighted_median_and_shared_off_target_smear_variance() -> None:
     assert float(me6[0, 5]) < 55.0  # no static pedestal added on top of the shared 50.0
 
 
+def test_smear_error_ignores_a_fixed_row_pattern() -> None:
+    """A row pattern shared by all cadences is not noise, so it must not enter the error."""
+    rng = np.random.default_rng(3)
+    n_t, ny, sig = 500, 40, 5.0
+    noise = rng.normal(0.0, sig, (n_t, ny, 1))
+    fixed = 10 * sig * np.linspace(-1, 1, ny)[None, :, None]  # the same in every cadence
+    args = (np.full(noise.shape, 1 / sig**2), np.full(noise.shape, sig), np.ones((ny, 1), bool))
+    loc, err = _solve_huber_smear_location(100.0 + fixed + noise, *args)
+    assert np.median(err) < 1.5 * np.std(loc)
+
+
+@pytest.mark.parametrize("n_t", [1, 2, 5])
+def test_smear_error_keeps_real_scatter_with_few_cadences(n_t: int) -> None:
+    """A fixed pattern cannot be told from noise in a few cadences, so all scatter must count."""
+    rng = np.random.default_rng(4)
+    ny, n_col, sig = 40, 200, 5.0
+    noise = rng.normal(0.0, 3 * sig, (n_t, ny, n_col))  # 3 times the noise given to the solver
+    args = (np.full(noise.shape, 1 / sig**2), np.full(noise.shape, sig), np.ones((ny, n_col), bool))
+    loc, err = _solve_huber_smear_location(100.0 + noise, *args)
+    np.testing.assert_allclose(np.sqrt(np.mean(err**2)), np.std(loc), rtol=0.1)
+
+
 def test_desmear_all_bloomed_positive_sky_warns_and_marks_bkgsub() -> None:
     """[MUND-ADV-7] All-bloomed BACKAPP=False cutout without FLUX_BKG warns & sets BKGSUB=True."""
     rng = np.random.default_rng(77)

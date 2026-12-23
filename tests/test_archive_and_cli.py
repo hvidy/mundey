@@ -593,6 +593,47 @@ def test_cli_prefetch_honours_1crv5p_build_alt_and_readonly_cache_mund_p2(
     assert np.all(np.isfinite(cal_pos_offline.flux.value))
 
 
+def _prefetch_build_alt(bundle, cache: Path) -> dict[str, bytes]:
+    """Run ``mundey prefetch --build-alt`` and return the alternate smear caches it wrote."""
+    args = ["--tpf", str(bundle.tpf_path), "--ddir", str(bundle.ddir), "--cache-dir", str(cache)]
+    assert cli_main(["prefetch", *args, "--build-alt", "--offline"]) == 0
+    return {p.name: p.read_bytes() for p in cache.rglob("*-alt-*blf.fits")}
+
+
+@pytest.mark.parametrize("row0_1based", [1993, 1900])  # stamp reaches the top CCD row, or not
+def test_default_calibration_reuses_prefetch_build_alt_cache(
+    tpf_builder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row0_1based: int
+) -> None:
+    bundle = tpf_builder(
+        tmp_path / "src",
+        row0_1based=row0_1based,
+        nx=11,
+        ny=56,
+        n_cadences=6,
+        bleed_in_smrow=True,  # saturated collateral smear: this star needs the alternate smear
+        flag_bad_cadence=False,
+        seed=902,
+    )
+    cache = tmp_path / "cache"
+    built = _prefetch_build_alt(bundle, cache)
+    assert built
+
+    def build_again(*args, **kwargs):
+        raise AssertionError("the alternate smear was built again")
+
+    monkeypatch.setattr("mundey.calibration._run_cold_alternate_pass", build_again)
+    cal = recalibrate_tpf(bundle.tpf_path, ddir=bundle.ddir, cache_dir=cache, offline=True)
+    assert cal.hdu[0].header["SMEARMOD"] == "alternate"
+    assert {p.name: p.read_bytes() for p in cache.rglob("*-alt-*blf.fits")} == built
+
+
+def test_prefetch_build_alt_writes_nothing_for_a_star_that_needs_no_alternate_smear(
+    tpf_builder, tmp_path: Path
+) -> None:
+    bundle = tpf_builder(tmp_path / "src", row0_1based=1900, n_cadences=6, include_bleed=False)
+    assert _prefetch_build_alt(bundle, tmp_path / "cache") == {}
+
+
 class _SizedFakeS3FileSystem(FakeS3FileSystem):
     """Fake with file sizes and ranged reads, as ``s3fs`` has."""
 
