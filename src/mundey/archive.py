@@ -47,8 +47,9 @@ DOWNLOAD_WAIT_SECONDS: int = 30
 #        ``smear="automatic"``) estimates only columns whose collateral smear is itself
 #        saturated. A cache is reused only for the same selection, so products made under the
 #        older rule are never reused as if they were collateral-first.
+#     6: the smear error no longer counts a row pattern that is the same in every cadence.
 BLF_CACHE_VERSION: int = 3
-ALT_SMEAR_CACHE_VERSION: int = 5
+ALT_SMEAR_CACHE_VERSION: int = 6
 
 # Columns of the per-output ``ALT_COLS`` extension (one row per output column, 512 rows):
 # (name, FITS format, unit).
