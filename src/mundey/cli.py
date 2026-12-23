@@ -100,7 +100,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument(
         "--build-alt",
         action="store_true",
-        help="Pre-build target-scoped -alt-*-blf.fits caches for --tpf inputs.",
+        help="Also build the alternate smear cache (-alt-*-blf.fits) of each --tpf that needs one "
+        "in the default calibration, which then reuses it.",
     )
     p_pre.add_argument(
         "--offline",
@@ -248,7 +249,7 @@ def _run_prefetch(args: argparse.Namespace) -> int:
                 Path(tpf_str).expanduser(),
                 cache_dir=args.cache_dir,
                 ddir=args.ddir,
-                smear="alternate",
+                smear="automatic",  # the default mode: it rejects caches made by "alternate"
                 offline=True,
                 strict_hpc=args.strict_hpc,
                 chunk_rows=args.chunk_rows,
