@@ -342,8 +342,8 @@ def test_version_and_read_smear_err_export_symmetry(
     synthetic_1output_bundle,
     tmp_path: Path,
 ) -> None:
-    """mundey v2.1.0 must export read_smear_err with FITS-path and quality_mask=None symmetry."""
-    assert mundey.__version__ == "2.1.0"
+    """mundey v2.1.1 must export read_smear_err with FITS-path and quality_mask=None symmetry."""
+    assert mundey.__version__ == "2.1.1"
     assert "read_smear_err" in mundey.__all__
     assert read_smear_err is read_smear_err_column
 

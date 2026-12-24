@@ -1,12 +1,12 @@
 [build-system]
-requires = ["hatchling>=1.24"]
+requires = ["hatchling>=1.24", "hatch-fancy-pypi-readme>=24.1"]
 build-backend = "hatchling.build"
 
 [project]
 name = "mundey"
-version = "2.1.0"
+version = "2.1.1"
 description = "Recalibration of TESS target pixel files for saturated bright stars."
-readme = "README.md"
+dynamic = ["readme"]
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
 authors = [
@@ -97,4 +97,19 @@ testpaths = ["tests"]
 addopts = "-ra -m 'not slow'"
 markers = [
     "slow: full-sector integration tests excluded from fast unit suite",
+]
+
+
+# PyPI shows the README on its own page, where relative links do not work. When the
+# package is built, these rules point the pictures and links at this version on GitHub.
+[tool.hatch.metadata.hooks.fancy-pypi-readme]
+content-type = "text/markdown"
+fragments = [{ path = "README.md" }]
+substitutions = [
+    # Pictures
+    { pattern = '(!\[[^\]]*\])\(/?(?!https?:)([^)\s]+)\)', replacement = '\1(https://raw.githubusercontent.com/hvidy/mundey/v$HFPR_VERSION/\2)' },
+    # Links to a heading in the README
+    { pattern = '\]\(#([^)\s]+)\)', replacement = '](https://github.com/hvidy/mundey/blob/v$HFPR_VERSION/README.md#\1)' },
+    # Links to other files
+    { pattern = '\]\(/?(?!https?:)([^)\s]+)\)', replacement = '](https://github.com/hvidy/mundey/blob/v$HFPR_VERSION/\1)' },
 ]
