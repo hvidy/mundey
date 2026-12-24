@@ -87,6 +87,7 @@ A short piece of the file is a good first try: `mundey.recalibrate_tpf(raw[:2000
 - [A very bright TESS star](https://github.com/hvidy/halophot/blob/stable/docs/bright-tess-star.md): all the steps, from pixels to light curve.
 - [Technical notes](docs/technical-notes.md): how the calibration works.
 - [Running on a cluster](docs/hpc.md): the command line, and computers without internet.
+- Using an AI assistant? Point it to [AGENTS.md](AGENTS.md).
 
 ## Contributors
 
