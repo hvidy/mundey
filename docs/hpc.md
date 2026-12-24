@@ -23,12 +23,14 @@ With `--strict-hpc`, a cache under `/fred` (which limits the number of files) is
 
 A Slurm array script for the prefetch stage is in [`hpc/mundey_prefetch.sbatch`](../hpc/mundey_prefetch.sbatch). It:
 
-- runs in the Apptainer image `$MYFRED/containers/halo.sif`;
+- runs in the Apptainer image `$MYFRED/containers/halo.sif` if it exists, and otherwise uses the installed `mundey`;
 - asks for 15 GB of the node's local disk (`--tmp=15G`) and stages files there (`$JOBFS`);
 - publishes `-blf.fits` caches to `$SCRATCH/.cache/tess_bright`, without lock files;
 - writes its logs to `/aphid/scratch-3month/%u/logs`;
 - fixes the number of XLA and BLAS threads;
 - archives a `.tar` of each task to `/fred` when it exits.
+
+It prefetches the 2-minute files; add `CADENCE=20s` or `CADENCE=both` to the `--export` list for 20-second data. Change the `--account` line in the script to your own project.
 
 Compute nodes on NT have **no outbound internet**, so the prefetch job must be submitted from a **`trevor`** node. Create the log directory first, so that logs do not use up inodes on `/fred` or your `/home` quota. Change the path to the script if your checkout is outside `$HOME`.
 

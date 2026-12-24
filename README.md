@@ -6,63 +6,69 @@ Saving Sirius: recalibration of TESS target pixel files for the brightest stars.
 
 A very bright star saturates the TESS camera and spills charge along whole columns. This can spoil the *smear* correction, which removes light collected during readout. `mundey` recalibrates the raw counts and repairs it, for the bright star and for others in its columns.
 
-![Sirius before mundey](images/Sirius-before.png)
+![A tall, narrow image of Sirius before and after mundey. Before, most columns are negative (blue). After, the sky is faintly positive and the saturated columns are dark red.](images/sirius_before_after.png)
 
-Sirius in Sector 6 as delivered (11 columns by 1287 rows, squashed to fit). In the white pixels far too much smear has been subtracted, leaving negative flux.
+Sirius in Sector 6 (11 columns by 1287 rows, stretched sideways). As delivered, far too much smear has been subtracted and flux is negative (blue). `mundey` repairs it.
 
-![Sirius after mundey](images/Sirius-after.png)
-
-The same data after `mundey`: the white areas show faint sky again, and the saturated trails are yellow.
-
-The steps are **`mundey`** (calibrate) → [`tessbkgd`](https://github.com/hvidy/tessbkgd) (subtract the sky) → [`halophot`](https://github.com/hvidy/halophot) (light curve) → [`sippy`](https://github.com/benjaminpope/sippy) (power spectrum; installed as `sippy-astro`).
+The steps are **`mundey`** (calibrate the pixels) → [`tessbkgd`](https://github.com/hvidy/tessbkgd) (subtract the sky) → [`halophot`](https://github.com/hvidy/halophot) (light curve) → [`sippy`](https://github.com/benjaminpope/sippy) (power spectrum; installed as `sippy-astro`). You do not need `mundey` if your star does not saturate and is not in the columns of one that does.
 
 ## Install
 
 With Python 3.11 or 3.12. Use 3.12 if you also want `sippy`, which needs it.
 
 ```bash
-pip install "mundey[hpc] @ git+https://github.com/hvidy/mundey.git@v2.1.0"
+pip install "mundey[hpc,plot] @ git+https://github.com/hvidy/mundey.git@v2.1.0"
 ```
 
-You need `[hpc]` on a laptop too, to download calibration files from MAST. Plain `pip install mundey` gets an old, different version.
+You need `[hpc]` on a laptop too, to download calibration files from MAST. `[plot]` adds `matplotlib` for the figure. Plain `pip install mundey` gets an old, different version.
 
-## Calibrate a star
+## Calibrate your star
 
-Use a 2-minute or 20-second target pixel file from MAST, which still holds the raw counts. The example below reads a short piece of the Sirius data and needs no download. Its files come with a clone of the repository (`git clone https://github.com/hvidy/mundey.git`), not with the installed package, so run it inside [`mundey/notebooks/`](notebooks/).
+> **The first run downloads about 5 to 7 GB** of calibration files from MAST. It can take well over half an hour, and sometimes hours. See [The first run](#the-first-run).
+
+Start from a 2-minute or 20-second *target pixel file* (the small image around your star at each exposure) from MAST, which still holds the raw counts. You can get one with `lk.search_targetpixelfile("your star", author="SPOC", exptime=120).download()`.
 
 ```python
 import lightkurve as lk
 import matplotlib.pyplot as plt
 import mundey
 
-raw = lk.read("tess2018349182459-s0006-0000000322899250-0126-s_tp.fits")
-calibrated = mundey.recalibrate_tpf(raw, ddir=".", offline=True)
-calibrated.to_fits("sirius_calibrated_tp.fits", overwrite=True)
+raw = lk.read("your_star_tp.fits")
+calibrated = mundey.recalibrate_tpf(raw)
+calibrated.to_fits("calibrated_tp.fits", overwrite=True)
 
 mundey.plot_diagnostics(calibrated, raw_tpf=raw)
 plt.show()
 ```
 
-The bundled calibration files are trimmed: 8 of the 100 cadences have none, so expect a warning and a `CADMISS` of 8.
+## Tutorial
 
-For your own star, leave out `ddir="."` and `offline=True`, and `mundey` downloads what it needs. Get `raw` with `lk.search_targetpixelfile("your star", author="SPOC", exptime=120).download()`.
-
-The first such run is slow. It downloads about 5 to 7 GB of calibration files from MAST and shows a progress bar for each file. This can take well over half an hour, and sometimes hours, depending on the connection to MAST. This happens once for each sector, camera and CCD quarter (the columns are read out in four blocks); other stars there reuse the files, from `~/.cache/tess_bright`. To download them beforehand, run `mundey prefetch --tpf FILE` on your target pixel file. `mundey` waits out a short loss of connection by itself, for about 10 minutes. If it still fails, run it again: finished files are kept.
+**[Calibrating Sirius in five cells](notebooks/sirius_example.ipynb)**, with a short piece of data that comes with the repository and needs no download. To run it yourself, clone the repository (`git clone https://github.com/hvidy/mundey.git`) and open the notebook in `mundey/notebooks/`.
 
 ## Check the result
 
-The figure has three panels:
+The figure from `plot_diagnostics` has three panels:
 
 - **Left**, the file as you got it. Dark stripes below the star are over-subtracted columns.
-- **Middle**, after `mundey`. The stripes should be gone. Red outlines are saturated pixels. Orange dashed lines are columns whose smear could not be repaired well. Cyan dotted lines are columns with metal straps behind them, which pick up more scattered light. `CADMISS` counts cadences with no calibration data: expect 0 for your own star.
+- **Middle**, after `mundey`. The stripes should be gone. Red outlines are saturated pixels. Orange dashed lines are columns whose smear could not be repaired well. Cyan dotted lines are columns with metal straps behind them, which pick up more scattered light. `CADMISS` counts cadences (exposures) with no calibration data: expect 0 for your own star.
 - **Right**, the level at the bottom of each column, mostly sky. It should be above zero and similar from column to column.
 
-Warnings:
+Warnings you may see:
 
 - `tpfmodel submodule is not available`: from `lightkurve`; ignore it.
-- `TPF cadences lack matching collateral`: those cadences have no calibration data and are left blank.
+- `TPF cadences lack matching collateral`: those cadences have no calibration data and are left blank. The data in the tutorial is cut down, so 8 of its 100 cadences do this.
 
 Some scattered light is always present; `tessbkgd` subtracts it with the sky. `mundey` blanks only the cadences where it floods the pixels.
+
+## The first run
+
+The download happens once for each sector, camera and CCD quarter (the columns are read out in four blocks); a progress bar shows each file. Other stars there reuse the files, from `~/.cache/tess_bright`. To download them beforehand:
+
+```bash
+mundey prefetch --tpf your_star_tp.fits
+```
+
+`mundey` waits out a short loss of connection by itself, for about 10 minutes. If it still fails, run it again: finished files are kept.
 
 ## Memory and time
 
@@ -81,6 +87,7 @@ A short piece of the file is a good first try: `mundey.recalibrate_tpf(raw[:2000
 - [A very bright TESS star](https://github.com/hvidy/halophot/blob/stable/docs/bright-tess-star.md): all the steps, from pixels to light curve.
 - [Technical notes](docs/technical-notes.md): how the calibration works.
 - [Running on a cluster](docs/hpc.md): the command line, and computers without internet.
+- Using an AI assistant? Point it to [AGENTS.md](AGENTS.md).
 
 ## Contributors
 
