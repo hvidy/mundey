@@ -338,12 +338,12 @@ def test_recalibrate_ddir_on_fred_routes_to_xdg_and_scratch_env_caches(
     assert len(list((scratch_dir / ".cache" / "tess_bright" / "s0020").glob("*-blf.fits"))) == 2
 
 
-def test_version_2_0_1_and_read_smear_err_export_symmetry(
+def test_version_and_read_smear_err_export_symmetry(
     synthetic_1output_bundle,
     tmp_path: Path,
 ) -> None:
-    """mundey v2.0.1 must export read_smear_err with FITS-path and quality_mask=None symmetry."""
-    assert mundey.__version__ == "2.0.1"
+    """mundey v2.1.0 must export read_smear_err with FITS-path and quality_mask=None symmetry."""
+    assert mundey.__version__ == "2.1.0"
     assert "read_smear_err" in mundey.__all__
     assert read_smear_err is read_smear_err_column
 
@@ -478,9 +478,10 @@ def test_hpc_sbatch_redirects_apptainer_cache_and_tmp_off_home() -> None:
     if bash_bin is not None:
         subprocess.run([bash_bin, "-n", str(sbatch_path)], check=True)
 
-    readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
-    assert "trevor" in readme_text
-    assert "/aphid/scratch-3month/$USER/logs" in readme_text
+    hpc_doc_text = (repo_root / "docs" / "hpc.md").read_text(encoding="utf-8")
+    assert "trevor" in hpc_doc_text
+    assert "/aphid/scratch-3month/$USER/logs" in hpc_doc_text
+    assert "docs/hpc.md" in (repo_root / "README.md").read_text(encoding="utf-8")
 
     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     assert "zarr" not in pyproject_text

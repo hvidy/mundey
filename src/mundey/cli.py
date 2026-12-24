@@ -100,7 +100,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument(
         "--build-alt",
         action="store_true",
-        help="Pre-build target-scoped -alt-*-blf.fits caches for --tpf inputs.",
+        help="Also build the alternate smear cache (-alt-*-blf.fits) of each --tpf that needs one "
+        "in the default calibration, which then reuses it.",
     )
     p_pre.add_argument(
         "--offline",
@@ -124,15 +125,26 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("-o", "--output", type=str, required=True, help="Output FITS path.")
     p_cal.add_argument(
         "--smear",
-        choices=("automatic", "standard", "alternate"),
+        choices=("automatic", "standard", "alternate", "alternate_collateral"),
         default="automatic",
-        help="Smear estimation mode (default: automatic).",
+        help=(
+            "Smear estimation mode (default: automatic). 'alternate_collateral' and, when it "
+            "resolves to the alternate estimator, 'automatic' replace the collateral smear only "
+            "where it is itself saturated or flagged; 'alternate' uses the older, broader "
+            "column selection."
+        ),
     )
     p_cal.add_argument(
         "--cadence-match",
         choices=("cadenceno", "positional"),
         default="cadenceno",
         help="Collateral cadence pairing mode (default: cadenceno).",
+    )
+    p_cal.add_argument(
+        "--strap-buffer-px",
+        type=int,
+        default=2,
+        help="Strap flag buffer in columns on each side (0..8, default: 2).",
     )
     p_cal.add_argument(
         "--missing-cadence",
@@ -237,7 +249,7 @@ def _run_prefetch(args: argparse.Namespace) -> int:
                 Path(tpf_str).expanduser(),
                 cache_dir=args.cache_dir,
                 ddir=args.ddir,
-                smear="alternate",
+                smear="automatic",  # the default mode: it rejects caches made by "alternate"
                 offline=True,
                 strict_hpc=args.strict_hpc,
                 chunk_rows=args.chunk_rows,
@@ -256,6 +268,7 @@ def _run_calibrate(args: argparse.Namespace) -> int:
             args.tpf,
             saturation_flux_threshold=args.saturation_threshold,
             verbose=args.verbose,
+            strap_buffer_px=args.strap_buffer_px,
         )
     else:
         cal_tpf = recalibrate_tpf(
@@ -268,6 +281,7 @@ def _run_calibrate(args: argparse.Namespace) -> int:
             offline=args.offline,
             strict_hpc=args.strict_hpc,
             verbose=args.verbose,
+            strap_buffer_px=args.strap_buffer_px,
         )
     with atomic_temp_path(out_path) as tmp:
         cal_tpf.to_fits(str(tmp), overwrite=True)
