@@ -4,10 +4,10 @@
 
 ## Using it on a star
 
-Install from GitHub. The PyPI package called `mundey` is old.
+Install from PyPI, with Python 3.11 or later. On an older Python, `pip` silently installs an old version instead.
 
 ```bash
-pip install "mundey[hpc,plot] @ git+https://github.com/hvidy/mundey.git@v2.1.0"
+pip install "mundey[hpc,plot]"
 ```
 
 `[hpc]` is needed on a laptop too. The shortest correct code:
