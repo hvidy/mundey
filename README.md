@@ -1,5 +1,5 @@
 # mundey
-[![Licence](http://img.shields.io/badge/license-GPLv3-blue.svg?style=flat)](http://www.gnu.org/licenses/gpl-3.0.html)
+[![Licence](https://img.shields.io/badge/license-GPLv3-blue.svg?style=flat)](https://www.gnu.org/licenses/gpl-3.0.html)
 [![integration](https://github.com/hvidy/mundey/actions/workflows/tests.yml/badge.svg)](https://github.com/hvidy/mundey/actions/workflows/tests.yml)
 
 Saving Sirius: recalibration of TESS target pixel files for the brightest stars.
@@ -17,10 +17,10 @@ The steps are **`mundey`** (calibrate the pixels) → [`tessbkgd`](https://githu
 With Python 3.11 or 3.12. Use 3.12 if you also want `sippy`, which needs it.
 
 ```bash
-pip install "mundey[hpc,plot] @ git+https://github.com/hvidy/mundey.git@v2.1.0"
+pip install "mundey[hpc,plot]"
 ```
 
-You need `[hpc]` on a laptop too, to download calibration files from MAST. `[plot]` adds `matplotlib` for the figure. Plain `pip install mundey` gets an old, different version.
+You need `[hpc]` on a laptop too, to download calibration files from MAST. `[plot]` adds `matplotlib` for the figure. On a Python older than 3.11, `pip` silently installs an old version instead.
 
 ## Calibrate your star
 
